@@ -1,7 +1,8 @@
 # trader_core — multi-venue core (Arcus × Entropy/Hyperliquid × Lighter)
 
-Independent package next to `phase0_probe/` (which is untouched). **Read-only by construction**: no keys, no
-transaction code, no signing libraries. All money / price / size / fee / slippage values are `decimal.Decimal`;
+Independent package next to `phase0_probe/` (which is untouched). **No live order path by construction**: no keys,
+no venue transaction code, no signing libraries. Since Sprint 4B there is an OMS + coordinator, but it talks to an
+abstract `ExchangeGateway` whose ONLY implementation is the deterministic `PaperExchange` (static guard). All money / price / size / fee / slippage values are `decimal.Decimal`;
 system time is read only by `clock.SystemClock` (`time.time_ns`).
 
 **Sans-I/O boundary (static guard `tests/test_static_guard.py`)**: `adapters/` are pure synchronous state machines fed
@@ -13,6 +14,9 @@ with already-decoded frames; `models`, `registry`, `registry_sync`, `evaluator`,
 cd trader_core && uv sync && uv run pytest -q && uv run pyflakes src tests scripts
 uv run python scripts/sync_registry.py                 # startup spec check vs live REST (exit 1 on CRITICAL)
 uv run python scripts/smoke_live_adapters.py           # 180 s live read-only smoke, NVDA,BTC,SNDK
+uv run python scripts/run_paper_replay.py --sqlite reports/<smoke dir>/smoke.sqlite \
+    --preset green-poke-1 --lighter-tier premium --modes all --policy low-wear   # OFFLINE paper replay (SIMULATED)
+uv run python scripts/run_paper_replay.py --synthetic --duration-s 600            # synthetic L2, no data needed
 ```
 
 | module | role |
@@ -29,6 +33,12 @@ uv run python scripts/smoke_live_adapters.py           # 180 s live read-only sm
 | `instruments.py` | **Sprint 4A** — default universe (names only, no contract numbers) |
 | `hl_format.py` | **Sprint 4A** — HL price (≤ 5 significant figures, ≤ `6 − szDecimals` decimals, integers always valid) and size (`szDecimals`) formatter, explicit rounding |
 | `presets.py` | **Sprint 4A** — `green-poke-1` (Tokyo) preset: network ms Arcus 17 / Lighter 153 / HL 420 + Lighter tier bump |
+| `oms.py` | **Sprint 4B** — `OrderManager`: 10 persisted states + transient `PENDING_RESERVE`, legal transition table, write-ahead `RESERVED` before any send, `SUBMITTING` durable before the gateway call, deterministic `client_order_id`, Lighter `client_order_index` (≤ 2^48−1) + nonce allocators, idempotent fills on `(venue, trade_id)`, ack / cancel timeouts → `UNKNOWN_RECONCILING` → query-first reconcile, `recover_from_store()`; refuses any order without a fresh approved `RiskDecision` |
+| `oms_store.py` | **Sprint 4B** — `SqliteOmsStore` (separate DB): WAL, `synchronous=FULL`, `busy_timeout ≤ 2000`, `BEGIN IMMEDIATE` + explicit `ROLLBACK` → `PersistError` (caller refuses to send), `schema_version`, `quick_check` |
+| `positions.py` | **Sprint 4B** — average-cost `PositionBook` from de-duplicated fills (realised PnL and fees kept apart), exposures → `PortfolioState` |
+| `coordinator.py` | **Sprint 4B** — `PairCoordinator`: `RiskEngine.evaluate` before every open, `evaluate_risk_reducing` for hedge / repair / flatten / close; flows `DUAL_IOC` (+ repair) and `MAKER_TAKER` (post-only primary, IOC hedge per confirmed fill, maker timeout cancel, hedge slippage bound); never-over-hedge invariant; one-leg failure → emergency flatten + pair pause, KillSwitch on flatten failure / repeated failures |
+| `paper_exchange.py` | **Sprint 4B** — deterministic paper venues (FakeClock): latency, Lighter tier speed bumps + per-key FIFO, async ACK / fills via `poll`, venue rules (HL / Lighter no FOK, HL 5-sig-fig prices, Lighter `orderExpiry` / nonce / client order index, Arcus `goodTilTime`), partial fills, post-only crossing, fault injection |
+| `replay.py` | **Sprint 4B** — pure replay pieces: `ReplayAdapter` (feeds reconstructed books through the real aggregator), L1-anchored ladder from 4A summaries, synthetic L2, `ReplayMetrics` + disclaimer |
 | `storage.py` | `AsyncStore`: long tables + `schema_version`, WAL / `synchronous=NORMAL` / `busy_timeout=2000`, `asyncio.Queue` + `asyncio.to_thread` batch writer, flush + `wal_checkpoint(TRUNCATE)` on close |
 
 ## Formulas (bps)
@@ -54,6 +64,20 @@ uv run python scripts/smoke_live_adapters.py           # 180 s live read-only sm
   structure as documented plus `marketId`, `markPrice`, `oracleEpoch` (µs), `markEpochNanos`.
 * Readiness: HL / Lighter 100 % HEALTHY, Arcus 99.4 % (first sample before the first contiguous delta).
 
+## Sprint 4B execution model (PAPER ONLY)
+
+* Evaluator execution modes per pair: `DUAL_TAKER` (Sprint 3B/4A model, default), `MAKER_A_TAKER_B`,
+  `MAKER_B_TAKER_A` (A/B = canonical pair legs). Maker leg prices at its own touch and pays the maker fee +
+  `maker_adverse_bps_per_trade` (placeholder 0.5); the latency penalty counts only the 2 hedge taker trades:
+  `2 × (maker network ms + taker speed bump + taker network ms)`. Per-venue `maker_fee_bps` / `taker_fee_bps` /
+  `latency_bps_per_ms_by_venue` overrides (measured values) fall back to the registry fee tier.
+* HL STALE = connection freshness: every `activeAssetCtx` frame (≈1 Hz) and pong re-proves all HL books; an idle book
+  never goes STALE while the connection is alive (> 2 s silence → STALE, > 15 s → UNHEALTHY).
+* Paper replay reports separate `theoretical_*` (evaluator at decision time) from `simulated_*` (paper fills) and
+  always carry the disclaimer: **simulated results are not live PnL and not expected profit.** 4A smoke DBs store
+  only L1 + total depth per ~5 s, so the replay rebuilds an L1-anchored synthetic ladder (depth × haircut 0.1) and
+  holds each sample until the next.
+
 ## Unverified / TODO
 
 * HL minimum order value is not published (REST / docs): `$10` kept as working value — `TODO: VERIFY_FROM_DOCS`.
@@ -61,3 +85,6 @@ uv run python scripts/smoke_live_adapters.py           # 180 s live read-only sm
 * Stablecoin peg source (USDG / USDC quote feed) — the risk engine takes `StablecoinPegState` from the caller.
 * Arcus books on ONE socket for all markets (Sprint 2 used one per market): clean in the 181 s smoke, longer runs TBD.
 * Latency penalty coefficient, slippage per trade and risk limits are placeholders until calibrated.
+* Sprint 4B: Arcus `goodTilTime` "≥ 1 month" modelled as 30 days; Lighter GTT taker bump assumed = taker bump; min
+  notional not enforced for reduce-only orders; Arcus `clientId` charset; maker adverse-selection 0.5 bps placeholder;
+  paper engine has no queue model and does not deplete the book — all `TODO: VERIFY_FROM_DOCS` / calibration.

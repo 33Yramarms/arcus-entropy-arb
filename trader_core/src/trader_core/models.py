@@ -26,6 +26,19 @@ class VenueHealth(StrEnum):
     UNHEALTHY = "UNHEALTHY"              # disconnected, watchdog silence, or consecutive-error limit reached
 
 
+class Side(StrEnum):
+    BUY = "BUY"
+    SELL = "SELL"
+
+    @property
+    def sign(self) -> int:
+        return 1 if self is Side.BUY else -1
+
+    @property
+    def opposite(self) -> "Side":
+        return Side.SELL if self is Side.BUY else Side.BUY
+
+
 class AssetClass(StrEnum):
     CRYPTO = "crypto"
     US_EQUITY_ETF = "us_equity_etf"
@@ -208,6 +221,22 @@ PAIR_ARCUS_HL = Pair(VenueId.ARCUS, VenueId.HYPERLIQUID)
 ALL_PAIRS: tuple[Pair, ...] = (PAIR_ARCUS_LIGHTER, PAIR_HL_LIGHTER, PAIR_ARCUS_HL)
 
 
+class ExecutionMode(StrEnum):
+    """How the two legs of a pair are executed (Sprint 4B). ``A`` / ``B`` are the CANONICAL pair legs
+    (``Pair.a`` < ``Pair.b`` in ARCUS < HYPERLIQUID < LIGHTER order), e.g. for ARCUS↔LIGHTER ``MAKER_A_TAKER_B`` =
+    Arcus post-only maker + Lighter taker hedge."""
+    DUAL_TAKER = "DUAL_TAKER"
+    MAKER_A_TAKER_B = "MAKER_A_TAKER_B"
+    MAKER_B_TAKER_A = "MAKER_B_TAKER_A"
+
+    def maker_venue(self, pair: "Pair") -> "VenueId | None":
+        if self is ExecutionMode.MAKER_A_TAKER_B:
+            return pair.a
+        if self is ExecutionMode.MAKER_B_TAKER_A:
+            return pair.b
+        return None
+
+
 class OpportunityStatus(StrEnum):
     OK = "OK"
     BASIS_WARMUP = "BASIS_WARMUP"              # priced, but no rolling basis centre yet -> not in the ARBITRAGE view
@@ -244,9 +273,12 @@ class Opportunity:
     net_bps: Decimal | None = None
     risk_adjusted_net_bps: Decimal | None = None
     detail: str = ""
+    execution_mode: ExecutionMode = ExecutionMode.DUAL_TAKER   # Sprint 4B (default = the Sprint 3B/4A model)
 
     def __post_init__(self) -> None:
         require_decimal("Opportunity.q_usd", self.q_usd, positive=True)
+        if not isinstance(self.execution_mode, ExecutionMode):
+            raise TypeError("execution_mode must be an ExecutionMode")
         if not self.pair.contains(self.buy_venue) or self.pair.other(self.buy_venue) is not self.sell_venue:
             raise ValueError("buy/sell venues must be the two legs of the pair")
 

@@ -37,7 +37,29 @@ Results:
   opening AND closing a delta-neutral hedge; identity: net ≈ (basis_now − basis_center) − wear).
 
 Views: ``ARBITRAGE`` = status OK, sorted by risk_adjusted_net_bps DESC; ``LOW_WEAR_HEDGE`` = best (lowest-wear)
-direction per (symbol, pair) among OK / BASIS_WARMUP rows, sorted by round_trip_wear_bps ASC.
+direction per (symbol, pair, Q, execution mode) among OK / BASIS_WARMUP rows, sorted by round_trip_wear_bps ASC.
+
+Execution modes (Sprint 4B, ``EvaluatorConfig.execution_modes``; default ``(DUAL_TAKER,)`` = the model above):
+
+* ``DUAL_TAKER`` — both legs taker on open and on close (4 taker trades), as above.
+* ``MAKER_A_TAKER_B`` / ``MAKER_B_TAKER_A`` — the maker venue (canonical leg ``a`` / ``b`` of the pair) rests a
+  post-only order AT ITS OWN TOUCH (maker buy at its best bid / maker sell at its best ask, on open and on close); the
+  other venue hedges with a taker order only after the maker fill is confirmed. Per round trip: 2 maker trades +
+  2 taker trades. Then
+  - prices: maker legs = touch price (a resting order fills at its own limit, never a VWAP walk); taker legs = VWAP
+    of ``base`` through visible depth (as above). ``base`` = Q / maker best bid (maker buys) or the taker ask walk
+    (taker buys), floored to the coarser lot;
+  - ``fees`` = 2 × (maker_fee(maker venue) + taker_fee(taker venue)); fee rates come from the registry tier unless
+    overridden by measured values in ``maker_fee_bps`` / ``taker_fee_bps`` (e.g. Arcus equity maker 0 + Lighter
+    Standard taker 0 = 0 bps explicit);
+  - ``slippage`` = 2 × (maker_adverse_bps(maker venue) + slip(taker venue)) — a resting fill pays no crossing
+    slippage but suffers adverse selection; ``maker_adverse_bps_per_trade`` default 0.5 bps is a PLACEHOLDER
+    [待标定] (RTH adverse-selection recording, Sprint 3B plan);
+  - ``latency_penalty`` = Σ over the 2 HEDGE taker trades of coef(taker venue) × (maker-venue fill-report latency =
+    its network ms + taker-venue speed bump + taker-venue network ms). Only taker trades carry a speed bump; the
+    maker leg's own bump (Lighter maker/post-only = 0 ms on every tier) delays queue entry only and is not charged.
+    ``coef`` = ``latency_bps_per_ms_by_venue[taker venue]`` if configured (measured), else ``latency_bps_per_ms``.
+* In ``DUAL_TAKER`` the per-venue coefficient applies to each venue's two taker trades in the same way.
 """
 from __future__ import annotations
 
@@ -51,7 +73,8 @@ from typing import Iterable, Mapping, Sequence
 
 from trader_core.aggregator import AggregatorState
 from trader_core.dec import BPS, TWO, ZERO, floor_to_step
-from trader_core.models import BookView, OpportunityStatus, OrderLevel, Opportunity, Pair, VenueId
+from trader_core.models import (BookView, ExecutionMode, FeeTier, OpportunityStatus, OrderLevel, Opportunity, Pair,
+                                VenueId)
 from trader_core.registry import InstrumentRegistry
 
 
@@ -68,6 +91,31 @@ class EvaluatorConfig:
         {v: 0 for v in VenueId}))
     latency_bps_per_ms: Decimal = Decimal("0.01")
     risk_aversion: Decimal = Decimal(1)
+    # ---- Sprint 4B: execution modes + measured per-venue overrides (empty mapping = registry / global default)
+    execution_modes: tuple[ExecutionMode, ...] = (ExecutionMode.DUAL_TAKER,)
+    maker_fee_bps: Mapping[VenueId, Decimal] = field(default_factory=lambda: MappingProxyType({}))
+    taker_fee_bps: Mapping[VenueId, Decimal] = field(default_factory=lambda: MappingProxyType({}))
+    maker_adverse_bps_per_trade: Mapping[VenueId, Decimal] = field(default_factory=lambda: MappingProxyType(
+        {v: Decimal("0.5") for v in VenueId}))
+    latency_bps_per_ms_by_venue: Mapping[VenueId, Decimal] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        if not self.execution_modes or not all(isinstance(m, ExecutionMode) for m in self.execution_modes):
+            raise ValueError("execution_modes must be a non-empty tuple of ExecutionMode")
+        for name in ("maker_fee_bps", "taker_fee_bps", "maker_adverse_bps_per_trade", "latency_bps_per_ms_by_venue",
+                     "slippage_bps_per_trade"):
+            for v, x in getattr(self, name).items():
+                if not isinstance(x, Decimal) or not x.is_finite():
+                    raise TypeError(f"EvaluatorConfig.{name}[{v}] must be a finite Decimal")
+
+    def maker_fee(self, venue: VenueId, tier_bps: Decimal) -> Decimal:
+        return self.maker_fee_bps.get(venue, tier_bps)
+
+    def taker_fee(self, venue: VenueId, tier_bps: Decimal) -> Decimal:
+        return self.taker_fee_bps.get(venue, tier_bps)
+
+    def latency_coef(self, venue: VenueId) -> Decimal:
+        return self.latency_bps_per_ms_by_venue.get(venue, self.latency_bps_per_ms)
 
 
 @dataclass(frozen=True)
@@ -194,15 +242,24 @@ class EvaluationResult:
 
 def evaluate_direction(*, symbol: str, pair: Pair, buy: VenueId, buy_book: BookView, sell_book: BookView,
                        registry: InstrumentRegistry, q_usd: Decimal, basis: BasisStats, config: EvaluatorConfig,
-                       ts_ms: int) -> Opportunity:
+                       ts_ms: int, mode: ExecutionMode = ExecutionMode.DUAL_TAKER) -> Opportunity:
     sell = pair.other(buy)
-    common = dict(canonical_symbol=symbol, pair=pair, buy_venue=buy, sell_venue=sell, q_usd=q_usd, ts_ms=ts_ms)
+    maker = mode.maker_venue(pair)
+    common = dict(canonical_symbol=symbol, pair=pair, buy_venue=buy, sell_venue=sell, q_usd=q_usd, ts_ms=ts_ms,
+                  execution_mode=mode)
     lb, ls = registry.listing(buy, symbol), registry.listing(sell, symbol)
     assert lb is not None and ls is not None
-    spend = base_for_notional(buy_book.asks, q_usd)
-    if spend is None:
-        return Opportunity(status=OpportunityStatus.INSUFFICIENT_DEPTH, detail=f"{buy.name} asks < Q", **common)
-    base = floor_to_step(spend.base_qty, max(lb.lot_size, ls.lot_size))
+    lot = max(lb.lot_size, ls.lot_size)
+    if maker is buy:                                       # maker BUY rests at its own best bid
+        if not buy_book.bids or not buy_book.asks:
+            return Opportunity(status=OpportunityStatus.INSUFFICIENT_DEPTH, detail=f"{buy.name} touch missing",
+                               **common)
+        base = floor_to_step(q_usd / buy_book.bids[0].price, lot)
+    else:
+        spend = base_for_notional(buy_book.asks, q_usd)
+        if spend is None:
+            return Opportunity(status=OpportunityStatus.INSUFFICIENT_DEPTH, detail=f"{buy.name} asks < Q", **common)
+        base = floor_to_step(spend.base_qty, lot)
     if base <= ZERO:
         return Opportunity(status=OpportunityStatus.BELOW_MIN_NOTIONAL, detail="Q below one lot", **common)
     legs = {"open_buy": vwap_for_base(buy_book.asks, base), "open_sell": vwap_for_base(sell_book.bids, base),
@@ -211,21 +268,42 @@ def evaluate_direction(*, symbol: str, pair: Pair, buy: VenueId, buy_book: BookV
     if short:
         return Opportunity(status=OpportunityStatus.INSUFFICIENT_DEPTH, base_qty=base,
                            detail="depth short on " + ",".join(short), **common)
-    ob, os_, cs, cb = (legs[k].vwap for k in ("open_buy", "open_sell", "close_sell", "close_buy"))  # type: ignore[union-attr]
+    t_ob, t_os, t_cs, t_cb = (legs[k].vwap for k in ("open_buy", "open_sell", "close_sell", "close_buy"))  # type: ignore[union-attr]
+    fair_x, fair_y = (t_ob + t_cs) / TWO, (t_os + t_cb) / TWO          # Q-depth references (mode independent)
+    ob, os_, cs, cb = t_ob, t_os, t_cs, t_cb
+    if maker is buy:                                       # maker on the buy venue: open at bid, close at ask
+        ob, cs = buy_book.bids[0].price, buy_book.asks[0].price
+    elif maker is sell:                                    # maker on the sell venue: open at ask, close at bid
+        os_, cb = sell_book.asks[0].price, sell_book.bids[0].price
     if base * ob < lb.min_notional or base * os_ < ls.min_notional:
         return Opportunity(status=OpportunityStatus.BELOW_MIN_NOTIONAL, base_qty=base, **common)
-    fair_x, fair_y = (ob + cs) / TWO, (os_ + cb) / TWO
     ref = (ob + os_) / TWO
     open_spread = (os_ - ob) / ref * BPS
     open_cross = ((ob - fair_x) / fair_x + (fair_y - os_) / fair_y) * BPS
     close_cross = ((fair_x - cs) / fair_x + (cb - fair_y) / fair_y) * BPS
     basis_now = (fair_y - fair_x) / ((fair_x + fair_y) / TWO) * BPS
-    fee_b, fee_s = registry.fee_tier(buy, symbol), registry.fee_tier(sell, symbol)
-    fees = TWO * (fee_b.taker_bps + fee_s.taker_bps)
-    slip = TWO * (config.slippage_bps_per_trade.get(buy, ZERO) + config.slippage_bps_per_trade.get(sell, ZERO))
-    latency_ms = 2 * (fee_b.taker_latency_ms + config.network_latency_ms.get(buy, 0)) + \
-        2 * (fee_s.taker_latency_ms + config.network_latency_ms.get(sell, 0))
-    lat_pen = config.latency_bps_per_ms * Decimal(latency_ms)
+    tier_b, tier_s = registry.fee_tier(buy, symbol), registry.fee_tier(sell, symbol)
+    net_ms = config.network_latency_ms
+
+    def fee(v: VenueId, tier: FeeTier) -> Decimal:
+        return config.maker_fee(v, tier.maker_bps) if v is maker else config.taker_fee(v, tier.taker_bps)
+
+    def slip_of(v: VenueId) -> Decimal:
+        if v is maker:
+            return config.maker_adverse_bps_per_trade.get(v, ZERO)
+        return config.slippage_bps_per_trade.get(v, ZERO)
+
+    fees = TWO * (fee(buy, tier_b) + fee(sell, tier_s))
+    slip = TWO * (slip_of(buy) + slip_of(sell))
+    if maker is None:
+        lat_parts = [(buy, tier_b.taker_latency_ms + net_ms.get(buy, 0)),
+                     (sell, tier_s.taker_latency_ms + net_ms.get(sell, 0))]
+    else:
+        taker = pair.other(maker)
+        t_tier = tier_b if taker is buy else tier_s
+        lat_parts = [(taker, net_ms.get(maker, 0) + t_tier.taker_latency_ms + net_ms.get(taker, 0))]
+    latency_ms = sum(2 * ms for _v, ms in lat_parts)
+    lat_pen = sum((config.latency_coef(v) * Decimal(2 * ms) for v, ms in lat_parts), ZERO)
     wear = open_cross + close_cross + fees + slip + lat_pen
     # rolling centre is stored in pair order (b − a); flip it when we buy b / sell a
     sign = Decimal(1) if buy is pair.a else Decimal(-1)
@@ -240,7 +318,8 @@ def evaluate_direction(*, symbol: str, pair: Pair, buy: VenueId, buy_book: BookV
                        basis_center_bps=center, basis_dispersion_bps=disp, open_cross_bps=open_cross,
                        close_cross_bps=close_cross, fees_bps=fees, slippage_bps=slip, latency_penalty_bps=lat_pen,
                        round_trip_wear_bps=wear, net_bps=net, risk_adjusted_net_bps=risk_adj,
-                       detail=f"latency_ms={latency_ms} lighter_tier={registry.lighter_tier}", **common)
+                       detail=f"mode={mode.value} latency_ms={latency_ms} lighter_tier={registry.lighter_tier}",
+                       **common)
 
 
 def _pair_task(symbol: str, pair: Pair, state: AggregatorState, registry: InstrumentRegistry,
@@ -257,26 +336,28 @@ def _pair_task(symbol: str, pair: Pair, state: AggregatorState, registry: Instru
     stats = basis.get((symbol, pair), BasisStats(None, None, 0))
     out = []
     for q in q_values:
-        for buy, bbook, sbook in ((pair.a, ba, bb), (pair.b, bb, ba)):
-            out.append(evaluate_direction(symbol=symbol, pair=pair, buy=buy, buy_book=bbook, sell_book=sbook,
-                                          registry=registry, q_usd=q, basis=stats, config=config,
-                                          ts_ms=state.now_ms))
+        for mode in config.execution_modes:
+            for buy, bbook, sbook in ((pair.a, ba, bb), (pair.b, bb, ba)):
+                out.append(evaluate_direction(symbol=symbol, pair=pair, buy=buy, buy_book=bbook, sell_book=sbook,
+                                              registry=registry, q_usd=q, basis=stats, config=config,
+                                              ts_ms=state.now_ms, mode=mode))
     return out, None
 
 
 def _rank(opps: list[Opportunity], masked: list[tuple[str, Pair, str]], ts: int) -> EvaluationResult:
     arb = sorted((o for o in opps if o.status is OpportunityStatus.OK),
                  key=lambda o: (-(o.risk_adjusted_net_bps or ZERO), o.canonical_symbol, o.pair.label, o.buy_venue.value,
-                                o.q_usd))
-    best: dict[tuple[str, Pair, Decimal], Opportunity] = {}
+                                o.q_usd, o.execution_mode.value))
+    best: dict[tuple[str, Pair, Decimal, ExecutionMode], Opportunity] = {}
     for o in opps:
         if o.status not in (OpportunityStatus.OK, OpportunityStatus.BASIS_WARMUP) or o.round_trip_wear_bps is None:
             continue
-        k = (o.canonical_symbol, o.pair, o.q_usd)
+        k = (o.canonical_symbol, o.pair, o.q_usd, o.execution_mode)
         cur = best.get(k)
         if cur is None or (o.round_trip_wear_bps, o.buy_venue.value) < (cur.round_trip_wear_bps, cur.buy_venue.value):
             best[k] = o
-    wear = sorted(best.values(), key=lambda o: (o.round_trip_wear_bps, o.canonical_symbol, o.pair.label, o.q_usd))
+    wear = sorted(best.values(), key=lambda o: (o.round_trip_wear_bps, o.canonical_symbol, o.pair.label, o.q_usd,
+                                                o.execution_mode.value))
     return EvaluationResult(ts, tuple(opps), tuple(arb), tuple(wear), tuple(masked))
 
 

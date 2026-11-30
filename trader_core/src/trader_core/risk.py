@@ -21,7 +21,17 @@ Global layer:
   GROSS_EXPOSURE_LIMIT   projected total gross exposure > ``max_gross_exposure_usd``
   NET_EXPOSURE_LIMIT     projected |unhedged net| > ``max_unhedged_net_usd``
   MAX_CONSECUTIVE_LOSSES consecutive losing round trips >= ``max_consecutive_losses``
+  STABLECOIN_DEPEG       (Sprint 4A) a NEW cross-stablecoin open (legs settle in different stablecoins, e.g. Arcus
+                         USDG vs Hyperliquid / Lighter USDC — ``registry.VENUE_COLLATERAL``) while either stablecoin is
+                         more than ``max_stablecoin_depeg_bps`` away from 1 USD, or the two deviate from each other by
+                         more than that; with ``require_peg_data`` also when the peg snapshot is missing / older than
+                         ``max_peg_age_ms`` (fail closed). Closing intents (``opens_position=False``) are never
+                         blocked by this rule (they reduce exposure). Same-stablecoin pairs (HL↔Lighter) are exempt.
   KILL_SWITCH            global kill switch engaged (hard stop, checked first)
+
+Peg input: :class:`StablecoinPegState` is passed EXPLICITLY as the optional 4th argument of ``evaluate`` (market data
+from an external read-only source chosen by the caller, e.g. a USDG/USDC quote; this package does not fetch it —
+TODO: VERIFY_FROM_DOCS which feed to use). It is not part of the aggregator state because no venue feed carries it.
 Input sanity:
   INVALID_INTENT         non-positive notional / stale intent timestamp in the future
 """
@@ -32,12 +42,12 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Mapping
+from typing import Any, Mapping
 
 from trader_core.aggregator import AggregatorState
-from trader_core.dec import ZERO
+from trader_core.dec import BPS, ONE, TWO, ZERO
 from trader_core.models import BookView, RiskDecision, TradeIntent, VenueHealth, VenueId
-from trader_core.registry import InstrumentRegistry
+from trader_core.registry import VENUE_COLLATERAL, InstrumentRegistry
 
 
 class RejectCode(StrEnum):
@@ -55,6 +65,7 @@ class RejectCode(StrEnum):
     GROSS_EXPOSURE_LIMIT = "GROSS_EXPOSURE_LIMIT"
     NET_EXPOSURE_LIMIT = "NET_EXPOSURE_LIMIT"
     MAX_CONSECUTIVE_LOSSES = "MAX_CONSECUTIVE_LOSSES"
+    STABLECOIN_DEPEG = "STABLECOIN_DEPEG"
 
 
 LAYER = {RejectCode.KILL_SWITCH: "global", RejectCode.INVALID_INTENT: "input",
@@ -62,7 +73,8 @@ LAYER = {RejectCode.KILL_SWITCH: "global", RejectCode.INVALID_INTENT: "input",
          RejectCode.VENUE_ERROR_STREAK: "venue", RejectCode.SPEC_MISMATCH: "pair", RejectCode.NOTIONAL_LIMIT: "pair",
          RejectCode.SLIPPAGE_LIMIT: "pair", RejectCode.INSUFFICIENT_DEPTH: "pair",
          RejectCode.VENUE_POSITION_LIMIT: "global", RejectCode.GROSS_EXPOSURE_LIMIT: "global",
-         RejectCode.NET_EXPOSURE_LIMIT: "global", RejectCode.MAX_CONSECUTIVE_LOSSES: "global"}
+         RejectCode.NET_EXPOSURE_LIMIT: "global", RejectCode.MAX_CONSECUTIVE_LOSSES: "global",
+         RejectCode.STABLECOIN_DEPEG: "global"}
 
 
 @dataclass(frozen=True)
@@ -76,6 +88,33 @@ class RiskLimits:
     max_gross_exposure_usd: Decimal = Decimal(10_000)
     max_unhedged_net_usd: Decimal = Decimal(250)
     max_consecutive_losses: int = 3
+    max_stablecoin_depeg_bps: Decimal = Decimal(50)  # |price − 1 USD| per stablecoin and |USDG − USDC| relative, bps
+    max_peg_age_ms: int = 300_000                    # older peg snapshot = missing
+    require_peg_data: bool = False                   # True = fail closed (green-poke-1 preset); False = backward compat
+
+
+@dataclass(frozen=True)
+class StablecoinPegState:
+    """USD price of each settlement stablecoin (e.g. ``{"USDC": Decimal("0.9999"), "USDG": Decimal("1.0002")}``) at
+    ``ts_ms``. Supplied by the caller from a read-only source; ``source`` is kept for the audit trail."""
+    prices_usd: Mapping[str, Decimal]
+    ts_ms: int
+    source: str = ""
+
+    def __post_init__(self) -> None:
+        for coin, px in self.prices_usd.items():
+            if not isinstance(px, Decimal) or not px.is_finite() or px <= ZERO:
+                raise TypeError(f"peg price of {coin} must be a positive finite Decimal")
+
+    def depeg_bps(self, coin: str) -> Decimal | None:
+        px = self.prices_usd.get(coin)
+        return None if px is None else abs(px - ONE) * BPS
+
+    def relative_bps(self, a: str, b: str) -> Decimal | None:
+        pa, pb = self.prices_usd.get(a), self.prices_usd.get(b)
+        if pa is None or pb is None:
+            return None
+        return abs(pa - pb) / ((pa + pb) / TWO) * BPS
 
 
 @dataclass(frozen=True)
@@ -116,7 +155,7 @@ class RiskEngine:
         self.kill_switch = kill_switch or KillSwitch()
 
     def evaluate(self, intent: TradeIntent, aggregator_state: AggregatorState,
-                 portfolio_state: PortfolioState) -> RiskDecision:
+                 portfolio_state: PortfolioState, peg_state: StablecoinPegState | None = None) -> RiskDecision:
         L, st, pf = self.limits, aggregator_state, portfolio_state
         codes: list[RejectCode] = []
         details: list[str] = []
@@ -179,6 +218,30 @@ class RiskEngine:
             rej(RejectCode.NET_EXPOSURE_LIMIT, f"|{net_after}| > {L.max_unhedged_net_usd}")
         if pf.consecutive_losses >= L.max_consecutive_losses:
             rej(RejectCode.MAX_CONSECUTIVE_LOSSES, f"{pf.consecutive_losses} >= {L.max_consecutive_losses}")
+        self._check_depeg(intent, st.now_ms, peg_state, rej)
 
         return RiskDecision(intent_id=intent.intent_id, approved=not codes,
                             reject_reasons=tuple(c.value for c in codes), ts_ms=st.now_ms, details=tuple(details))
+
+    def _check_depeg(self, intent: TradeIntent, now_ms: int, peg: StablecoinPegState | None, rej: Any) -> None:
+        """Stablecoin depeg circuit breaker for NEW cross-stablecoin opens (see module docstring)."""
+        if not intent.opens_position:
+            return
+        cb, cs = VENUE_COLLATERAL[intent.buy_venue], VENUE_COLLATERAL[intent.sell_venue]
+        if cb == cs:
+            return
+        L = self.limits
+        coins = (cb, cs)
+        if peg is None or any(c not in peg.prices_usd for c in coins) or now_ms - peg.ts_ms > L.max_peg_age_ms:
+            if L.require_peg_data:
+                age = "missing" if peg is None else f"age {now_ms - peg.ts_ms} ms"
+                rej(RejectCode.STABLECOIN_DEPEG, f"no usable peg data for {cb}/{cs} ({age}; fail closed)")
+            return
+        for c in coins:
+            d = peg.depeg_bps(c)
+            if d is not None and d > L.max_stablecoin_depeg_bps:
+                rej(RejectCode.STABLECOIN_DEPEG, f"{c} {peg.prices_usd[c]} USD = {d:.2f} bps off peg > "
+                                                 f"{L.max_stablecoin_depeg_bps} bps")
+        r = peg.relative_bps(cb, cs)
+        if r is not None and r > L.max_stablecoin_depeg_bps:
+            rej(RejectCode.STABLECOIN_DEPEG, f"{cb}/{cs} relative {r:.2f} bps > {L.max_stablecoin_depeg_bps} bps")

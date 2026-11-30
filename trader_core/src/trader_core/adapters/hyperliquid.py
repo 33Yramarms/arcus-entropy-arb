@@ -6,9 +6,13 @@ Protocol (hyperliquid-docs websocket/subscriptions.md item 23, verified per coin
   ``{"u": WsL2Diff}`` / ``{"c": base64(raw-deflate(WsL2Diff))}`` with ``WsL2Diff.c`` = coin, ``t`` = time,
   ``r`` = [bid idx, ask idx] removed (positions in the PREVIOUS sorted book), ``l`` = [bids, asks] upserts by price.
 * Routing prototype: every frame is dispatched by its coin (``s.coin`` / ``u.c`` / decoded ``c.c``) to that coin's own
-  book; an unknown coin is counted and dropped. Multiple ``l2`` subscriptions on one socket follow the generic
-  subscribe docs but have NOT been exercised live by this project (Sprint 2 used one socket per coin):
-  [待实测确认] — TODO: VERIFY_FROM_DOCS (live multi-coin socket test).
+  book; an unknown coin is counted and dropped. VERIFIED LIVE (Sprint 4A smoke, 2026-12-01, 181 s, US box): 5 coins
+  (BTC, io:NVDA, io:SNDK + quiet io:GPRO / io:TCNT) with ``l2`` + ``activeAssetCtx`` on ONE socket: one
+  ``subscriptionResponse`` per subscription, 0 errors, 0 unrouted, 0 resyncs; diffs arrive ~every 545 ms per active
+  coin, ~93 % of them in the compressed ``c`` form.
+* Quiet books: HL sends NO empty diffs (0 of 1 068 diffs had empty ``l`` and ``r``); a quiet io book was silent for up
+  to 49.8 s. A book therefore cannot be proven current by its own diffs — the connection-level proof below
+  (pong every 5 s, ``activeAssetCtx`` ~1 / s / coin) is REQUIRED, not optional.
 * Validation on BOTH paths (Sprint 2 fix + this sprint's snapshot fix): every level must have price > 0 and
   size >= 0 (snapshot sizes must be > 0 to be kept); a bad level invalidates ONLY that coin and re-requests it with the
   documented ``unsubscribe`` + ``subscribe`` (first message after subscribing is a snapshot). Diff before snapshot,
@@ -16,8 +20,9 @@ Protocol (hyperliquid-docs websocket/subscriptions.md item 23, verified per coin
 * No sequence number exists on HL ``l2``; the book is proven current by each applied diff and by any frame on the
   connection (pong / ctx) while valid (Sprint 1.5 rule: a quiet book on a healthy connection is current).
 * Keepalive: HL requires the application ping ``{"method": "ping"}`` (docs: < 60 s); 5 s cadence + 15 s watchdog
-  (Sprint 2). Funding / oracle: ``activeAssetCtx`` ``ctx.funding`` (verified live) and ``ctx.oraclePx`` (documented
-  ``PerpsAssetCtx`` field, not yet read live: TODO: VERIFY_FROM_DOCS).
+  (Sprint 2). Funding / oracle: ``activeAssetCtx`` ``ctx.funding`` and ``ctx.oraclePx`` — both VERIFIED LIVE (Sprint 4A:
+  885 / 885 ctx frames carried a positive decimal-string ``oraclePx``; ctx keys = dayBaseVlm, dayNtlVlm, funding,
+  impactPxs, markPx, midPx, openInterest, oraclePx, premium, prevDayPx — as documented).
 """
 from __future__ import annotations
 

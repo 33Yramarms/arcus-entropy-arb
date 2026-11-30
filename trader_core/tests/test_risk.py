@@ -116,7 +116,8 @@ def test_every_reject_code_at_once_including_kill_switch() -> None:
     eng = RiskEngine(RiskLimits(max_staleness_ms=1_000, max_consecutive_venue_errors=0,
                                 max_notional_per_trade_usd=D(100), max_expected_slippage_bps=D(1),
                                 depth_coverage=D(10) ** 9, max_venue_position_usd=D(1), max_gross_exposure_usd=D(1),
-                                max_unhedged_net_usd=D(1), max_consecutive_losses=1), w.registry, ks)
+                                max_unhedged_net_usd=D(1), max_consecutive_losses=1,
+                                require_peg_data=True), w.registry, ks)       # Sprint 4A: no peg -> STABLECOIN_DEPEG
     w.registry.update_oracle_prices("BTC", {A: D(60_000), H: D(60_000), L: D(61_000)}, T0)
     w.clock.advance(1_500)                                     # Arcus leg STALE for the risk limit (1 s)
     w.agg.on_message(A, {"type": "error", "message": "x"})     # 1 Arcus error > 0 allowed
@@ -126,7 +127,7 @@ def test_every_reject_code_at_once_including_kill_switch() -> None:
                  ts=w.clock.now_ms() + 1)
     d = eng.evaluate(it, w.agg.state(), pf)
     assert d.reject_reasons[0] == "KILL_SWITCH" and not d.approved
-    assert set(d.reject_reasons) == {c.value for c in RejectCode} - {"VENUE_NOT_READY"}     # 13 codes in one go
+    assert set(d.reject_reasons) == {c.value for c in RejectCode} - {"VENUE_NOT_READY"}     # 14 codes in one go
     w.agg.on_message(H, {"channel": "l2", "data": {"s": {"coin": "BTC", "time": 1, "levels": [
         [{"px": "0", "sz": "1"}], [{"px": "2", "sz": "1"}]]}}})                          # HL BTC -> NOT_READY
     d2 = eng.evaluate(_intent(pair=PAIR_ARCUS_HL, buy=H, sell=A, ts=w.clock.now_ms()), w.agg.state(), pf)

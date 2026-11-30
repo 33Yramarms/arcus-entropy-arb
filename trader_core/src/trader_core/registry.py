@@ -13,7 +13,8 @@ and phase0_probe/reports/three_venue_overlap.md):
   Plus 0.5 / 0.5, taker 300 ms, maker 0 ms, cancel/modify 300 ms.
 
 Quote currency: Arcus prices in USD with USDG collateral; HL / Lighter USDC. They are treated as quote-equivalent
-(``QUOTE_EQUIVALENT``); the USDG/USDC peg is NOT modelled — TODO: VERIFY_FROM_DOCS (depeg tolerance).
+(``QUOTE_EQUIVALENT``) for pricing; the USDG/USDC peg is guarded by the risk engine's ``STABLECOIN_DEPEG`` breaker
+(Sprint 4A, ``risk.StablecoinPegState``) using ``VENUE_COLLATERAL``.
 """
 from __future__ import annotations
 
@@ -26,6 +27,10 @@ from trader_core.dec import BPS, ONE, TWO, ZERO
 from trader_core.models import ALL_PAIRS, CanonicalInstrument, FeeTier, Pair, VenueId, VenueInstrument
 
 DEFAULT_ORACLE_MISMATCH_BPS = Decimal(100)
+# Settlement / collateral stablecoin per venue (Sprint 3A overlap report + Sprint 4A REST: HL core and dex "io"
+# ``meta.collateralToken`` = 0 = spotMeta token "USDC"; Lighter docs: USDC; Arcus: USD-quoted, USDG collateral).
+VENUE_COLLATERAL: Mapping[VenueId, str] = MappingProxyType(
+    {VenueId.ARCUS: "USDG", VenueId.HYPERLIQUID: "USDC", VenueId.LIGHTER: "USDC"})
 QUOTE_EQUIVALENT = frozenset({"USD", "USDC"})      # Arcus "USD" (USDG collateral) ~ USDC; see module docstring
 
 _ARCUS_FEES = {
@@ -218,5 +223,5 @@ def hl_steps(sz_decimals: int, is_spot: bool = False) -> tuple[Decimal, Decimal]
     return ONE.scaleb(-max_dec), ONE.scaleb(-sz_decimals)
 
 
-__all__ = ["DEFAULT_ORACLE_MISMATCH_BPS", "LIGHTER_TIERS", "QUOTE_EQUIVALENT", "InstrumentRegistry", "SpecCheck",
+__all__ = ["DEFAULT_ORACLE_MISMATCH_BPS", "LIGHTER_TIERS", "QUOTE_EQUIVALENT", "VENUE_COLLATERAL", "InstrumentRegistry", "SpecCheck",
            "SpecError", "check_oracle_deviation", "hl_steps", "oracle_deviation_bps"]

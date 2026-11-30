@@ -14,8 +14,11 @@ Channels (docs.arcus.xyz api-reference/channels.md, websocket.md), routed by the
   advancing -> invalidate + reconnect.
 * Timestamps are µs (``timestamp // 1000`` -> ms). Levels are ``[price, size]`` rows; size ``"0"`` removes.
 * Funding: global ``markets`` channel ``fundingRate`` (hourly fraction, verified live). Oracle: ``oraclePrices``
-  channel ``prices[].marketDisplayName`` / ``price`` — documented in the channels.md snapshot but NOT yet exercised
-  live by this project: TODO: VERIFY_FROM_DOCS (live frame check).
+  channel ``prices[].marketDisplayName`` / ``price`` — VERIFIED LIVE (Sprint 4A, 2026-12-01: 2 084 / 2 084 rows parsed).
+  Observed frame: ``contents = {epoch, prices[]}``, rows ``{marketDisplayName, marketId, price, markPrice}`` plus
+  ``oracleEpoch`` (µs) and ``markEpochNanos`` on updates; the ``subscribed`` frame has ``epoch: 0``; ~25 % of rows
+  carry no ``oracleEpoch`` (mark-only updates repeating the last oracle ``price``). With ``id`` the stream is per
+  market; without ``id`` every market is streamed. No parser change was needed.
 * Keepalive: library-native ping frames (``ping_interval=20`` as in Sprint 2), no application ping.
 """
 from __future__ import annotations
@@ -242,5 +245,5 @@ class ArcusAdapter(VenueFeedAdapter):
             name = row.get("marketDisplayName") if isinstance(row, dict) else None
             px = D_opt(row.get("price")) if name in self.markets else None
             if px is not None and px > 0:
-                out.append((name, px, "arcus.oraclePrices.price"))   # TODO: VERIFY_FROM_DOCS (live frame)
+                out.append((name, px, "arcus.oraclePrices.price"))   # verified live 2026-12-01 (Sprint 4A)
         return FeedResult(oracle=tuple(out))

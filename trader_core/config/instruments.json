@@ -1,0 +1,427 @@
+{
+ "schema": 1,
+ "fetched_ms": 1796068024814,
+ "source": "live REST: Arcus /v1/markets, HL metaAndAssetCtxs(''/'io') + spotMeta, Lighter /api/v1/orderBookDetails",
+ "instruments": [
+  {
+   "canonical_symbol": "BTC",
+   "asset_class": "crypto",
+   "listings": [
+    {
+     "venue": "arcus",
+     "native_symbol": "BTC-USD",
+     "quote_currency": "USD",
+     "multiplier": "1",
+     "tick_size": "0.1",
+     "lot_size": "0.00000001",
+     "min_notional": "5",
+     "min_notional_source": "rest",
+     "market_id": 1,
+     "fee_class": "crypto"
+    },
+    {
+     "venue": "hyperliquid",
+     "native_symbol": "BTC",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.1",
+     "lot_size": "0.00001",
+     "min_notional": "10",
+     "min_notional_source": "fallback $10 (TODO: VERIFY_FROM_DOCS \u2014 HL publishes no minimum)",
+     "market_id": null,
+     "fee_class": "core"
+    },
+    {
+     "venue": "lighter",
+     "native_symbol": "BTC",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.1",
+     "lot_size": "0.00001",
+     "min_notional": "10",
+     "min_notional_source": "rest",
+     "market_id": 1,
+     "fee_class": "default"
+    }
+   ]
+  },
+  {
+   "canonical_symbol": "ETH",
+   "asset_class": "crypto",
+   "listings": [
+    {
+     "venue": "arcus",
+     "native_symbol": "ETH-USD",
+     "quote_currency": "USD",
+     "multiplier": "1",
+     "tick_size": "0.01",
+     "lot_size": "0.0000001",
+     "min_notional": "5",
+     "min_notional_source": "rest",
+     "market_id": 2,
+     "fee_class": "crypto"
+    },
+    {
+     "venue": "hyperliquid",
+     "native_symbol": "ETH",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.01",
+     "lot_size": "0.0001",
+     "min_notional": "10",
+     "min_notional_source": "fallback $10 (TODO: VERIFY_FROM_DOCS \u2014 HL publishes no minimum)",
+     "market_id": null,
+     "fee_class": "core"
+    },
+    {
+     "venue": "lighter",
+     "native_symbol": "ETH",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.01",
+     "lot_size": "0.0001",
+     "min_notional": "10",
+     "min_notional_source": "rest",
+     "market_id": 0,
+     "fee_class": "default"
+    }
+   ]
+  },
+  {
+   "canonical_symbol": "SOL",
+   "asset_class": "crypto",
+   "listings": [
+    {
+     "venue": "arcus",
+     "native_symbol": "SOL-USD",
+     "quote_currency": "USD",
+     "multiplier": "1",
+     "tick_size": "0.001",
+     "lot_size": "0.000001",
+     "min_notional": "5",
+     "min_notional_source": "rest",
+     "market_id": 3,
+     "fee_class": "crypto"
+    },
+    {
+     "venue": "hyperliquid",
+     "native_symbol": "SOL",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.0001",
+     "lot_size": "0.01",
+     "min_notional": "10",
+     "min_notional_source": "fallback $10 (TODO: VERIFY_FROM_DOCS \u2014 HL publishes no minimum)",
+     "market_id": null,
+     "fee_class": "core"
+    },
+    {
+     "venue": "lighter",
+     "native_symbol": "SOL",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.001",
+     "lot_size": "0.001",
+     "min_notional": "10",
+     "min_notional_source": "rest",
+     "market_id": 2,
+     "fee_class": "default"
+    }
+   ]
+  },
+  {
+   "canonical_symbol": "NVDA",
+   "asset_class": "us_equity_etf",
+   "listings": [
+    {
+     "venue": "arcus",
+     "native_symbol": "NVDA-USD",
+     "quote_currency": "USD",
+     "multiplier": "1",
+     "tick_size": "0.01",
+     "lot_size": "0.0000001",
+     "min_notional": "5",
+     "min_notional_source": "rest",
+     "market_id": 28,
+     "fee_class": "equity"
+    },
+    {
+     "venue": "hyperliquid",
+     "native_symbol": "io:NVDA",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.001",
+     "lot_size": "0.001",
+     "min_notional": "10",
+     "min_notional_source": "fallback $10 (TODO: VERIFY_FROM_DOCS \u2014 HL publishes no minimum)",
+     "market_id": null,
+     "fee_class": "io"
+    },
+    {
+     "venue": "lighter",
+     "native_symbol": "NVDA",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.001",
+     "lot_size": "0.001",
+     "min_notional": "10",
+     "min_notional_source": "rest",
+     "market_id": 110,
+     "fee_class": "default"
+    }
+   ]
+  },
+  {
+   "canonical_symbol": "SNDK",
+   "asset_class": "us_equity_etf",
+   "listings": [
+    {
+     "venue": "arcus",
+     "native_symbol": "SNDK-USD",
+     "quote_currency": "USD",
+     "multiplier": "1",
+     "tick_size": "0.01",
+     "lot_size": "0.0000001",
+     "min_notional": "5",
+     "min_notional_source": "rest",
+     "market_id": 33,
+     "fee_class": "equity"
+    },
+    {
+     "venue": "hyperliquid",
+     "native_symbol": "io:SNDK",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.01",
+     "lot_size": "0.0001",
+     "min_notional": "10",
+     "min_notional_source": "fallback $10 (TODO: VERIFY_FROM_DOCS \u2014 HL publishes no minimum)",
+     "market_id": null,
+     "fee_class": "io"
+    },
+    {
+     "venue": "lighter",
+     "native_symbol": "SNDK",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.01",
+     "lot_size": "0.0001",
+     "min_notional": "10",
+     "min_notional_source": "rest",
+     "market_id": 11649,
+     "fee_class": "default"
+    }
+   ]
+  },
+  {
+   "canonical_symbol": "DRAM",
+   "asset_class": "us_equity_etf",
+   "listings": [
+    {
+     "venue": "arcus",
+     "native_symbol": "DRAM-USD",
+     "quote_currency": "USD",
+     "multiplier": "1",
+     "tick_size": "0.01",
+     "lot_size": "0.0000001",
+     "min_notional": "5",
+     "min_notional_source": "rest",
+     "market_id": 34,
+     "fee_class": "equity"
+    },
+    {
+     "venue": "hyperliquid",
+     "native_symbol": "io:DRAM",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.0001",
+     "lot_size": "0.01",
+     "min_notional": "10",
+     "min_notional_source": "fallback $10 (TODO: VERIFY_FROM_DOCS \u2014 HL publishes no minimum)",
+     "market_id": null,
+     "fee_class": "io"
+    },
+    {
+     "venue": "lighter",
+     "native_symbol": "DRAM",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.001",
+     "lot_size": "0.001",
+     "min_notional": "10",
+     "min_notional_source": "rest",
+     "market_id": 195,
+     "fee_class": "default"
+    }
+   ]
+  },
+  {
+   "canonical_symbol": "MU",
+   "asset_class": "us_equity_etf",
+   "listings": [
+    {
+     "venue": "arcus",
+     "native_symbol": "MU-USD",
+     "quote_currency": "USD",
+     "multiplier": "1",
+     "tick_size": "0.01",
+     "lot_size": "0.0000001",
+     "min_notional": "5",
+     "min_notional_source": "rest",
+     "market_id": 16,
+     "fee_class": "equity"
+    },
+    {
+     "venue": "hyperliquid",
+     "native_symbol": "io:MU",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.001",
+     "lot_size": "0.001",
+     "min_notional": "10",
+     "min_notional_source": "fallback $10 (TODO: VERIFY_FROM_DOCS \u2014 HL publishes no minimum)",
+     "market_id": null,
+     "fee_class": "io"
+    },
+    {
+     "venue": "lighter",
+     "native_symbol": "MU",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.01",
+     "lot_size": "0.0001",
+     "min_notional": "10",
+     "min_notional_source": "rest",
+     "market_id": 164,
+     "fee_class": "default"
+    }
+   ]
+  },
+  {
+   "canonical_symbol": "NBIS",
+   "asset_class": "us_equity_etf",
+   "listings": [
+    {
+     "venue": "arcus",
+     "native_symbol": "NBIS-USD",
+     "quote_currency": "USD",
+     "multiplier": "1",
+     "tick_size": "0.01",
+     "lot_size": "0.0000001",
+     "min_notional": "5",
+     "min_notional_source": "rest",
+     "market_id": 46,
+     "fee_class": "equity"
+    },
+    {
+     "venue": "hyperliquid",
+     "native_symbol": "io:NBIS",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.0001",
+     "lot_size": "0.01",
+     "min_notional": "10",
+     "min_notional_source": "fallback $10 (TODO: VERIFY_FROM_DOCS \u2014 HL publishes no minimum)",
+     "market_id": null,
+     "fee_class": "io"
+    },
+    {
+     "venue": "lighter",
+     "native_symbol": "NBIS",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.01",
+     "lot_size": "0.0001",
+     "min_notional": "10",
+     "min_notional_source": "rest",
+     "market_id": 189,
+     "fee_class": "default"
+    }
+   ]
+  },
+  {
+   "canonical_symbol": "CRCL",
+   "asset_class": "us_equity_etf",
+   "listings": [
+    {
+     "venue": "arcus",
+     "native_symbol": "CRCL-USD",
+     "quote_currency": "USD",
+     "multiplier": "1",
+     "tick_size": "0.01",
+     "lot_size": "0.0000001",
+     "min_notional": "5",
+     "min_notional_source": "rest",
+     "market_id": 19,
+     "fee_class": "equity"
+    },
+    {
+     "venue": "hyperliquid",
+     "native_symbol": "io:CRCL",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.001",
+     "lot_size": "0.001",
+     "min_notional": "10",
+     "min_notional_source": "fallback $10 (TODO: VERIFY_FROM_DOCS \u2014 HL publishes no minimum)",
+     "market_id": null,
+     "fee_class": "io"
+    },
+    {
+     "venue": "lighter",
+     "native_symbol": "CRCL",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.001",
+     "lot_size": "0.001",
+     "min_notional": "10",
+     "min_notional_source": "rest",
+     "market_id": 121,
+     "fee_class": "default"
+    }
+   ]
+  },
+  {
+   "canonical_symbol": "INTC",
+   "asset_class": "us_equity_etf",
+   "listings": [
+    {
+     "venue": "arcus",
+     "native_symbol": "INTC-USD",
+     "quote_currency": "USD",
+     "multiplier": "1",
+     "tick_size": "0.01",
+     "lot_size": "0.0000001",
+     "min_notional": "5",
+     "min_notional_source": "rest",
+     "market_id": 10,
+     "fee_class": "equity"
+    },
+    {
+     "venue": "hyperliquid",
+     "native_symbol": "io:INTC",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.0001",
+     "lot_size": "0.01",
+     "min_notional": "10",
+     "min_notional_source": "fallback $10 (TODO: VERIFY_FROM_DOCS \u2014 HL publishes no minimum)",
+     "market_id": null,
+     "fee_class": "io"
+    },
+    {
+     "venue": "lighter",
+     "native_symbol": "INTC",
+     "quote_currency": "USDC",
+     "multiplier": "1",
+     "tick_size": "0.001",
+     "lot_size": "0.001",
+     "min_notional": "10",
+     "min_notional_source": "rest",
+     "market_id": 137,
+     "fee_class": "default"
+    }
+   ]
+  }
+ ]
+}

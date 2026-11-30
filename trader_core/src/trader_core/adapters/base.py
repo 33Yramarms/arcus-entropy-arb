@@ -170,6 +170,11 @@ class VenueFeedAdapter(ABC):
             b.invalidate()
         return tuple(self.books())
 
+    def on_tick(self, now_ms: int) -> FeedResult:
+        """Periodic housekeeping called by the transport (>= once a second). Default: nothing (Sprint 5A: Arcus
+        per-market silence detection overrides it)."""
+        return FeedResult()
+
     def silence_ms(self, now_ms: int) -> int | None:
         return None if self.last_frame_ms is None else now_ms - self.last_frame_ms
 

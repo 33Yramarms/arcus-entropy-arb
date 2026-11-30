@@ -97,12 +97,27 @@ class MultiVenueAggregator:
 
     def on_message(self, venue: VenueId, msg: dict[str, Any]) -> FeedResult:
         """Feed one decoded frame of ``venue``. Never raises; returns the adapter result (control frames etc.)."""
+        return self._guarded(venue, lambda a, now: a.handle(msg, now))
+
+    def on_tick(self, venue: VenueId) -> FeedResult:
+        """Sprint 5A: periodic adapter housekeeping (Arcus per-market silence, HL pending reconciliation)."""
+        return self._guarded(venue, lambda a, now: a.on_tick(now))
+
+    def on_rest_snapshot(self, venue: VenueId, native: str, body: Any) -> FeedResult:
+        """Sprint 5A: a read-only REST book snapshot for reconciliation (HL ``l2Book``). Adapters without a
+        ``reconcile_snapshot`` method ignore it."""
+        def call(a: VenueFeedAdapter, now: int) -> FeedResult:
+            fn = getattr(a, "reconcile_snapshot", None)
+            return FeedResult() if fn is None else fn(native, body, now)
+        return self._guarded(venue, call)
+
+    def _guarded(self, venue: VenueId, call: Any) -> FeedResult:
         now = self.clock.now_ms()
         adapter = self.adapters.get(venue)
         if adapter is None:
             return FeedResult()
         try:
-            res = adapter.handle(msg, now)
+            res = call(adapter, now)
         except Exception as exc:                      # noqa: BLE001 — isolation boundary: never leak to other venues
             self._crash_errors[venue] += 1
             adapter.consecutive_errors += 1
@@ -158,6 +173,10 @@ class MultiVenueAggregator:
         if not isinstance(price, Decimal) or price <= 0:
             raise ValueError("oracle price must be a positive Decimal")
         self._oracle[(venue, symbol)] = price
+
+    def book(self, venue: VenueId, symbol: str) -> BookView | None:
+        """Latest published book (no state snapshot built) — Sprint 5A live paper matching."""
+        return self._books.get((venue, symbol))
 
     # ------------------------------------------------------------------ health
     def venue_unhealthy_reason(self, venue: VenueId, now: int | None = None) -> str | None:

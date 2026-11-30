@@ -106,6 +106,7 @@ class _PaperOrder:
     reason: str = ""
     last_book_key: tuple[int, int] | None = None
     reports_dropped: bool = False
+    cancel_sent_ms: int | None = None              # Sprint 5A: client sent a cancel (cancel window starts)
 
     @property
     def remaining(self) -> Decimal:
@@ -139,6 +140,11 @@ class PaperExchange:
         self.rejections: list[tuple[VenueId, str, str]] = []
         self.all_fills: list[FillReport] = []
         self.cancels_lost_race = 0
+        # Sprint 5A live-book stats, per venue: cancels that executed after the order was already done (lost the
+        # race), and maker fills that happened inside the cancel window (cancel sent, not yet executed — Lighter
+        # Standard: 300 ms cancel speed bump + latency)
+        self.cancel_race_lost_by_venue: dict[VenueId, int] = {v: 0 for v in VenueId}
+        self.fills_in_cancel_window_by_venue: dict[VenueId, int] = {v: 0 for v in VenueId}
 
     # ------------------------------------------------------------------ fault injection
     def drop_next_requests(self, venue: VenueId, n: int = 1) -> None:
@@ -192,6 +198,9 @@ class PaperExchange:
 
     def cancel(self, order: OrderSnapshot) -> None:
         v = order.venue
+        po = self._orders.get(order.client_order_id)
+        if po is not None and po.cancel_sent_ms is None:
+            po.cancel_sent_ms = self.clock.now_ms()
         if v in self._down:
             return
         self._at(self.clock.now_ms() + self.rules[v].latency_ms, "cancel_arrive", order)
@@ -376,6 +385,7 @@ class PaperExchange:
             return
         if po.state == "done":
             self.cancels_lost_race += 1
+            self.cancel_race_lost_by_venue[po.snap.venue] += 1
             self._report(po.snap.venue, ts, ExchangeEvent(EventKind.CANCEL_REJECTED, po.snap.venue, coid, ts,
                                                           reason=f"order already {po.final.value if po.final else 'done'}"),
                          coid)
@@ -394,6 +404,8 @@ class PaperExchange:
                        qty * price * bps / BPS, liquidity, ts)
         po.filled += qty
         po.fills.append(f)
+        if po.cancel_sent_ms is not None and liquidity == "maker":
+            self.fills_in_cancel_window_by_venue[v] += 1
         self.all_fills.append(f)
         self._report(v, ts, ExchangeEvent(EventKind.FILL, v, po.snap.client_order_id, ts, fill=f), po.snap.client_order_id)
         if po.remaining == ZERO and po.state == "resting":

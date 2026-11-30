@@ -20,7 +20,11 @@ Global layer:
   VENUE_POSITION_LIMIT   projected gross position on a venue > ``max_venue_position_usd``
   GROSS_EXPOSURE_LIMIT   projected total gross exposure > ``max_gross_exposure_usd``
   NET_EXPOSURE_LIMIT     projected |unhedged net| > ``max_unhedged_net_usd``
-  MAX_CONSECUTIVE_LOSSES consecutive losing round trips >= ``max_consecutive_losses``
+  MAX_CONSECUTIVE_LOSSES consecutive losing round trips >= ``max_consecutive_losses``. Sprint 5A: a round trip is a
+                         LOSS iff its NET realised PnL (gross price PnL − explicit fees) is < 0 — recorded through
+                         :meth:`RiskEngine.record_round_trip` (:class:`RoundTripResult`); a gross winner that the fees
+                         turn negative IS a loss, a net-zero / positive round trip resets the streak. The engine uses
+                         max(its own streak, ``PortfolioState.consecutive_losses``).
   STABLECOIN_DEPEG       (Sprint 4A) a NEW cross-stablecoin open (legs settle in different stablecoins, e.g. Arcus
                          USDG vs Hyperliquid / Lighter USDC — ``registry.VENUE_COLLATERAL``) while either stablecoin is
                          more than ``max_stablecoin_depeg_bps`` away from 1 USD, or the two deviate from each other by
@@ -28,6 +32,11 @@ Global layer:
                          ``max_peg_age_ms`` (fail closed). Closing intents (``opens_position=False``) are never
                          blocked by this rule (they reduce exposure). Same-stablecoin pairs (HL↔Lighter) are exempt.
   KILL_SWITCH            global kill switch engaged (hard stop, checked first)
+Venue layer (Sprint 5A):
+  VENUE_OPENS_BLOCKED    NEW opens touching a venue whose dead man's switch could not be renewed
+                         (:mod:`trader_core.dead_man_switch`: 2 consecutive renewal failures -> :meth:`block_venue_opens`;
+                         a later successful renewal -> :meth:`unblock_venue_opens`). Closing intents and every
+                         :meth:`evaluate_risk_reducing` order stay allowed (they reduce exposure).
 Pair layer (Sprint 4B):
   PAIR_PAUSED            the (symbol, pair) — or the pair for every symbol — was paused by the coordinator after a
                          one-leg failure (hedge rejected / timed out / slippage bound exceeded); manual resume only
@@ -35,9 +44,11 @@ Risk-reducing orders (Sprint 4B, :meth:`RiskEngine.evaluate_risk_reducing`):
   NOT_RISK_REDUCING      a hedge / repair / emergency / close order that would not strictly move the exposure toward
                          zero (wrong side, larger than the exposure = over-hedge, or nothing to reduce)
 
-Peg input: :class:`StablecoinPegState` is passed EXPLICITLY as the optional 4th argument of ``evaluate`` (market data
-from an external read-only source chosen by the caller, e.g. a USDG/USDC quote; this package does not fetch it —
-TODO: VERIFY_FROM_DOCS which feed to use). It is not part of the aggregator state because no venue feed carries it.
+Peg input: :class:`StablecoinPegState` is passed EXPLICITLY as the optional 4th argument of ``evaluate``. Sprint 5A: the
+live source is :mod:`trader_core.peg_feed` (pure parser + degraded-state machine for the PUBLIC Kraken ``Ticker``
+endpoint, pairs USDCUSD / USDTUSD / USDGUSD, mid of best bid / ask, polled every 30 s by
+``live_transport.PegPoller``); offline replays still pass an explicit 1.0 assumption that is labelled in the report.
+It is not part of the aggregator state because no venue feed carries it.
 Input sanity:
   INVALID_INTENT         non-positive notional / stale intent timestamp in the future
 """
@@ -74,6 +85,7 @@ class RejectCode(StrEnum):
     STABLECOIN_DEPEG = "STABLECOIN_DEPEG"
     PAIR_PAUSED = "PAIR_PAUSED"
     NOT_RISK_REDUCING = "NOT_RISK_REDUCING"
+    VENUE_OPENS_BLOCKED = "VENUE_OPENS_BLOCKED"
 
 
 LAYER = {RejectCode.KILL_SWITCH: "global", RejectCode.INVALID_INTENT: "input",
@@ -83,7 +95,7 @@ LAYER = {RejectCode.KILL_SWITCH: "global", RejectCode.INVALID_INTENT: "input",
          RejectCode.VENUE_POSITION_LIMIT: "global", RejectCode.GROSS_EXPOSURE_LIMIT: "global",
          RejectCode.NET_EXPOSURE_LIMIT: "global", RejectCode.MAX_CONSECUTIVE_LOSSES: "global",
          RejectCode.STABLECOIN_DEPEG: "global", RejectCode.PAIR_PAUSED: "pair",
-         RejectCode.NOT_RISK_REDUCING: "order"}
+         RejectCode.NOT_RISK_REDUCING: "order", RejectCode.VENUE_OPENS_BLOCKED: "venue"}
 
 
 @dataclass(frozen=True)
@@ -135,6 +147,30 @@ class PortfolioState:
     consecutive_losses: int = 0
 
 
+@dataclass(frozen=True)
+class RoundTripResult:
+    """Outcome of one finished pair group (CLOSED / FLATTENED), USD. ``gross_pnl_usd`` = Σ sell notional − Σ buy
+    notional (price PnL only); ``explicit_fees_usd`` = Σ venue fees charged on its fills (rebates negative)."""
+    group_id: str
+    gross_pnl_usd: Decimal
+    explicit_fees_usd: Decimal
+
+    def __post_init__(self) -> None:
+        for name in ("gross_pnl_usd", "explicit_fees_usd"):
+            v = getattr(self, name)
+            if not isinstance(v, Decimal) or not v.is_finite():
+                raise TypeError(f"RoundTripResult.{name} must be a finite Decimal")
+
+    @property
+    def net_pnl_usd(self) -> Decimal:
+        return self.gross_pnl_usd - self.explicit_fees_usd
+
+    @property
+    def is_loss(self) -> bool:
+        """Loss = NET realised PnL after explicit fees < 0 (never judged on gross)."""
+        return self.net_pnl_usd < ZERO
+
+
 class KillSwitch:
     """Global hard stop. Thread-safe; engaging it is idempotent and keeps the first reason."""
 
@@ -163,6 +199,38 @@ class RiskEngine:
         self.limits, self.registry = limits, registry
         self.kill_switch = kill_switch or KillSwitch()
         self._paused: dict[tuple[str | None, Pair], str] = {}
+        self._venue_blocks: dict[VenueId, str] = {}
+        self._loss_streak = 0
+        self.round_trips: list[RoundTripResult] = []
+
+    # ---- Sprint 5A: net-of-fees loss streak
+    def record_round_trip(self, result: RoundTripResult) -> int:
+        """Record a finished round trip; returns the consecutive-loss streak (judged on NET PnL after fees)."""
+        self.round_trips.append(result)
+        self._loss_streak = self._loss_streak + 1 if result.is_loss else 0
+        return self._loss_streak
+
+    @property
+    def consecutive_losses(self) -> int:
+        return self._loss_streak
+
+    def reset_loss_streak(self) -> None:
+        self._loss_streak = 0
+
+    # ---- Sprint 5A: per-venue open block (dead man's switch renewal failures)
+    def block_venue_opens(self, venue: VenueId, reason: str) -> None:
+        """Block NEW opens touching ``venue`` (idempotent, first reason kept). Risk-reducing orders stay allowed."""
+        self._venue_blocks.setdefault(venue, reason)
+
+    def unblock_venue_opens(self, venue: VenueId) -> None:
+        self._venue_blocks.pop(venue, None)
+
+    def venue_block_reason(self, venue: VenueId) -> str | None:
+        return self._venue_blocks.get(venue)
+
+    @property
+    def blocked_venues(self) -> Mapping[VenueId, str]:
+        return MappingProxyType(dict(self._venue_blocks))
 
     # ---- Sprint 4B: pair circuit breaker (set by the coordinator after a one-leg failure)
     def pause_pair(self, pair: Pair, reason: str, symbol: str | None = None) -> None:
@@ -237,6 +305,9 @@ class RiskEngine:
                 rej(RejectCode.VENUE_NOT_READY, v.name)
             elif h is VenueHealth.STALE or b.age_ms(st.now_ms) > L.max_staleness_ms:
                 rej(RejectCode.VENUE_STALE, f"{v.name} age {b.age_ms(st.now_ms)} ms > {L.max_staleness_ms} ms")
+            blocked = self._venue_blocks.get(v)
+            if blocked is not None and intent.opens_position:
+                rej(RejectCode.VENUE_OPENS_BLOCKED, f"{v.name}: {blocked}")
             errs = st.consecutive_errors.get(v, 0)
             if errs > L.max_consecutive_venue_errors:
                 rej(RejectCode.VENUE_ERROR_STREAK, f"{v.name} {errs} > {L.max_consecutive_venue_errors}")
@@ -270,8 +341,9 @@ class RiskEngine:
         net_after = pf.net_unhedged_usd + intent.buy_notional_usd - intent.sell_notional_usd
         if abs(net_after) > L.max_unhedged_net_usd:
             rej(RejectCode.NET_EXPOSURE_LIMIT, f"|{net_after}| > {L.max_unhedged_net_usd}")
-        if pf.consecutive_losses >= L.max_consecutive_losses:
-            rej(RejectCode.MAX_CONSECUTIVE_LOSSES, f"{pf.consecutive_losses} >= {L.max_consecutive_losses}")
+        streak = max(pf.consecutive_losses, self._loss_streak)
+        if streak >= L.max_consecutive_losses:
+            rej(RejectCode.MAX_CONSECUTIVE_LOSSES, f"{streak} net-of-fee losses >= {L.max_consecutive_losses}")
         self._check_depeg(intent, st.now_ms, peg_state, rej)
 
         return RiskDecision(intent_id=intent.intent_id, approved=not codes,

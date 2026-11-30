@@ -27,13 +27,26 @@ Protocol (hyperliquid-docs websocket/subscriptions.md item 23, verified per coin
   (Sprint 2). Funding / oracle: ``activeAssetCtx`` ``ctx.funding`` and ``ctx.oraclePx`` — both VERIFIED LIVE (Sprint 4A:
   885 / 885 ctx frames carried a positive decimal-string ``oraclePx``; ctx keys = dayBaseVlm, dayNtlVlm, funding,
   impactPxs, markPx, midPx, openInterest, oraclePx, premium, prevDayPx — as documented).
+* Sprint 5A — periodic REST reconciliation: every ``HL_RECONCILE_EVERY_MS`` (60 s) the transport POSTs
+  ``{"type": "l2Book", "coin": c}`` to ``/info`` (info-endpoint docs: ``{coin, time, levels: [[{px, sz, n}], [...]]}``,
+  at most 20 levels per side, full precision when ``nSigFigs`` is omitted) and hands the decoded body to
+  :meth:`HyperliquidAdapter.reconcile_snapshot`. The REST book is TIME-ALIGNED with the local diff book before
+  comparing (the two are never taken at the same instant): every applied snapshot / diff stores the top
+  ``HL_RECONCILE_LEVELS`` (10) levels per side under its exchange time (WsBook ``time`` / WsL2Diff ``t``) in a short
+  ring; the REST book at time ``T`` is compared with the local state that was current at ``T`` (the last state with
+  time <= T, provided a later diff or ``HL_RECONCILE_PENDING_MAX_MS`` of silence proves nothing else happened at or
+  before ``T``). Any price or size difference within the top 10 levels per side -> ``invalidate`` + the documented
+  ``unsubscribe`` / ``subscribe`` resync of that coin only. A REST snapshot older than the ring is skipped (counted).
+  Assumption: REST ``time`` and WsL2Diff ``t`` share one exchange clock (ms) — [待实测确认] TODO: VERIFY_FROM_DOCS.
 """
 from __future__ import annotations
 
 import base64
 import json
 import zlib
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 
 from trader_core.adapters.base import (BookIntegrityError, FeedResult, KeepAlivePolicy, LocalBook, VenueFeedAdapter,
@@ -43,6 +56,11 @@ from trader_core.models import VenueId
 
 HL_PING_EVERY_MS = 5_000
 HL_WATCHDOG_MS = 15_000
+HL_RECONCILE_EVERY_MS = 60_000
+HL_RECONCILE_LEVELS = 10
+HL_RECONCILE_PENDING_MAX_MS = 2_000      # REST book newer than every local diff: wait this long for a later diff
+HL_HISTORY = 512                         # local top-10 states kept per coin (~4 min at ~0.5 s per diff)
+Top = tuple[tuple[tuple[Decimal, Decimal], ...], tuple[tuple[Decimal, Decimal], ...]]
 
 
 def hl_decode(payload: str) -> Any:
@@ -57,6 +75,30 @@ class _HlCoin:
     resyncs: int = 0
     dropped_while_resyncing: int = 0
     awaiting_snapshot: bool = True
+    history: deque = field(default_factory=lambda: deque(maxlen=HL_HISTORY))   # (exchange t, Top)
+    pending_rest: tuple[int, Top, int] | None = None                            # (REST time, Top, recv_ms)
+    reconcile_checks: int = 0
+    reconcile_matches: int = 0
+    reconcile_mismatches: int = 0
+    reconcile_skipped: int = 0
+
+    def top(self) -> Top:
+        b = self.book
+        return (tuple(b.sorted_bids()[:HL_RECONCILE_LEVELS]), tuple(b.sorted_asks()[:HL_RECONCILE_LEVELS]))
+
+    def remember(self, t: int | None) -> None:
+        if t is not None:
+            self.history.append((t, self.top()))
+
+    def state_at(self, t: int) -> Top | None:
+        """Local top-10 that was current at exchange time ``t`` (None if ``t`` predates the ring)."""
+        found = None
+        for ht, top in self.history:
+            if ht <= t:
+                found = top
+            else:
+                break
+        return found
 
 
 class HyperliquidAdapter(VenueFeedAdapter):
@@ -86,7 +128,95 @@ class HyperliquidAdapter(VenueFeedAdapter):
     def on_disconnected(self) -> tuple[str, ...]:
         for st in self.coins.values():
             st.awaiting_snapshot = True
+            st.history.clear()
+            st.pending_rest = None
         return super().on_disconnected()
+
+    # ------------------------------------------------------------------ Sprint 5A: REST l2Book reconciliation
+    @staticmethod
+    def _parse_rest(body: Any, coin: str) -> tuple[int, Top]:
+        if not isinstance(body, dict) or body.get("coin") != coin:
+            raise BookIntegrityError(f"l2Book body is not for {coin}")
+        t = body.get("time")
+        if not isinstance(t, int) or isinstance(t, bool):
+            raise BookIntegrityError("l2Book body without integer time")
+        levels = body.get("levels")
+        if not isinstance(levels, list) or len(levels) != 2:
+            raise BookIntegrityError("l2Book levels must be [bids, asks]")
+        bids = [level(r["px"], r["sz"]) for r in levels[0] or []]
+        asks = [level(r["px"], r["sz"]) for r in levels[1] or []]
+        bids.sort(key=lambda x: x[0], reverse=True)
+        asks.sort(key=lambda x: x[0])
+        return t, (tuple(bids[:HL_RECONCILE_LEVELS]), tuple(asks[:HL_RECONCILE_LEVELS]))
+
+    def _compare(self, coin: str, st: _HlCoin, rest_t: int, rest: Top, local: Top) -> FeedResult:
+        st.reconcile_checks += 1
+        if local == rest:
+            st.reconcile_matches += 1
+            return FeedResult()
+        st.reconcile_mismatches += 1
+        diff = []
+        for name, lo, re in (("bid", local[0], rest[0]), ("ask", local[1], rest[1])):
+            for i in range(max(len(lo), len(re))):
+                a = lo[i] if i < len(lo) else None
+                b = re[i] if i < len(re) else None
+                if a != b:
+                    diff.append(f"{name}[{i}] local={a} rest={b}")
+                    break
+        res = self._resync(coin, st, f"REST l2Book mismatch at t={rest_t} (top {HL_RECONCILE_LEVELS}): "
+                                     + "; ".join(diff))
+        return merge((res, FeedResult(events=(("reconcile_mismatch", coin, "; ".join(diff)[:300]),))))
+
+    def reconcile_snapshot(self, coin: str, body: Any, recv_ms: int) -> FeedResult:
+        """Compare a REST ``l2Book`` body with the local diff book (time-aligned, see module docstring)."""
+        st = self.coins.get(coin)
+        if st is None:
+            return FeedResult(events=(("reconcile_unrouted", coin, "REST l2Book for an unknown coin"),))
+        try:
+            rest_t, rest = self._parse_rest(body, coin)
+        except (BookIntegrityError, ValueError, TypeError, KeyError) as exc:
+            st.reconcile_skipped += 1
+            return FeedResult(events=(("reconcile_bad_body", coin, f"{type(exc).__name__}: {exc}"[:300]),))
+        if not st.book.ready or not st.history:
+            st.reconcile_skipped += 1
+            return FeedResult(events=(("reconcile_skipped", coin, "local book not ready"),))
+        latest_t = st.history[-1][0]
+        if rest_t > latest_t:
+            st.pending_rest = (rest_t, rest, recv_ms)       # resolved by the next diff or after the pending window
+            return FeedResult()
+        local = st.state_at(rest_t)
+        if local is None:
+            st.reconcile_skipped += 1
+            return FeedResult(events=(("reconcile_skipped", coin, f"REST time {rest_t} older than local history"),))
+        return self._compare(coin, st, rest_t, rest, local)
+
+    def _resolve_pending_before_diff(self, coin: str, st: _HlCoin, diff_t: int | None) -> FeedResult | None:
+        """Called BEFORE applying a diff: a diff newer than the pending REST time proves the current local state
+        is the state at that time."""
+        p = st.pending_rest
+        if p is None or diff_t is None or diff_t <= p[0]:
+            return None
+        st.pending_rest = None
+        return self._compare(coin, st, p[0], p[1], st.top())
+
+    def _resolve_pending_after_diff(self, coin: str, st: _HlCoin, diff_t: int | None) -> FeedResult | None:
+        p = st.pending_rest
+        if p is None or diff_t is None or diff_t != p[0]:
+            return None
+        st.pending_rest = None
+        return self._compare(coin, st, p[0], p[1], st.top())
+
+    def on_tick(self, now_ms: int) -> FeedResult:
+        """A pending REST comparison with no later diff for ``HL_RECONCILE_PENDING_MAX_MS``: the quiet local book is
+        the book at that time (HL sends no empty diffs)."""
+        outs = []
+        for coin, st in self.coins.items():
+            p = st.pending_rest
+            if p is not None and now_ms - p[2] >= HL_RECONCILE_PENDING_MAX_MS:
+                st.pending_rest = None
+                if st.book.ready:
+                    outs.append(self._compare(coin, st, p[0], p[1], st.top()))
+        return merge(outs)
 
     # ------------------------------------------------------------------ routing
     @staticmethod
@@ -133,8 +263,17 @@ class HyperliquidAdapter(VenueFeedAdapter):
             if st.awaiting_snapshot:                       # diffs before the (re)subscribe snapshot are dropped
                 st.dropped_while_resyncing += 1
                 return FeedResult(updated=proven)
+            dt = data["u"].get("t") if isinstance(data["u"], dict) else None
+            dt = dt if isinstance(dt, int) and not isinstance(dt, bool) else None
+            pre = self._resolve_pending_before_diff(coin, st, dt)
+            if pre is not None and pre.invalidated:
+                return pre
             self._diff(st, data["u"], recv_ms)
-            return FeedResult(updated=(coin,))
+            st.remember(dt)
+            post = self._resolve_pending_after_diff(coin, st, dt)
+            if post is not None and post.invalidated:
+                return post
+            return merge([r for r in (pre, post) if r is not None] + [FeedResult(updated=(coin,))])
         except (BookIntegrityError, ValueError, TypeError, KeyError, IndexError) as exc:
             return self._resync(coin, st, f"{type(exc).__name__}: {exc}")
 
@@ -149,6 +288,8 @@ class HyperliquidAdapter(VenueFeedAdapter):
     def _resync(self, coin: str, st: _HlCoin, reason: str) -> FeedResult:
         st.book.invalidate()
         st.awaiting_snapshot = True
+        st.history.clear()
+        st.pending_rest = None
         st.resyncs += 1
         sub = self._sub(coin)
         return FeedResult(invalidated=(coin,), error=True, events=(("resubscribe", coin, reason[:300]),),
@@ -174,6 +315,9 @@ class HyperliquidAdapter(VenueFeedAdapter):
         b.valid, b.provisional = True, False
         b.recv_ms = b.confirmed_ms = recv_ms
         st.awaiting_snapshot = False
+        st.history.clear()
+        st.pending_rest = None
+        st.remember(b.exchange_ts_ms)
 
     def _diff(self, st: _HlCoin, diff: dict[str, Any], recv_ms: int) -> None:
         b = st.book

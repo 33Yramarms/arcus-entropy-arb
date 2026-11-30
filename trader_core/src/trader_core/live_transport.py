@@ -18,6 +18,16 @@ owns the connections and does nothing but move bytes:
   write queue (non-blocking) and to an optional frame tap (diagnostics, e.g. scripts/smoke_live_adapters.py).
 * Public REST (read-only GETs / HL ``info`` POSTs) used by the startup spec check (``registry_sync``) also lives here;
   the parsing / comparison logic is pure and lives in ``registry_sync.py``.
+* Sprint 5A (all read-only, unauthenticated, parsing stays pure in the adapters / ``peg_feed``):
+  - adapter housekeeping: ``MultiVenueAggregator.on_tick`` every ``TICK_MS`` per session (Arcus per-market silence
+    -> rebuild of that market only; HL pending reconciliation);
+  - HL REST ``l2Book`` reconciliation (:class:`RestReconcile`): every ``HL_RECONCILE_EVERY_MS`` (60 s) per coin
+    (coins staggered across the minute) the session POSTs ``{"type": "l2Book", "coin": c}`` to ``/info`` (weight 2,
+    hl_rate_limits.md) and feeds the body to ``MultiVenueAggregator.on_rest_snapshot``; a mismatch makes the adapter
+    invalidate the coin and the session sends the resulting unsubscribe / subscribe frames;
+  - :class:`PegPoller`: Kraken public ``Ticker`` (USDCUSD / USDTUSD / USDGUSD) every 30 s into
+    :class:`trader_core.peg_feed.PegFeed`; a failed poll is a WARNING event and the feed is DEGRADED (the RiskEngine
+    fails closed once the last good snapshot is older than ``max_peg_age_ms``).
 
 Endpoints (verified in Sprint 1–3A, phase0_probe/src/phase0_probe/venues.py and lighter.py): Arcus
 ``wss://api.arcus.xyz/v1/ws`` + ``https://api.arcus.xyz/v1/markets``; Hyperliquid ``wss://api.hyperliquid.xyz/ws`` +
@@ -32,15 +42,18 @@ import json
 import logging
 import random
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 import aiohttp
 import websockets
 
+from trader_core.adapters.base import FeedResult
+from trader_core.adapters.hyperliquid import HL_RECONCILE_EVERY_MS
 from trader_core.aggregator import MultiVenueAggregator
 from trader_core.clock import Clock
 from trader_core.dec import loads
 from trader_core.models import VenueId
+from trader_core.peg_feed import PegFeed, kraken_ticker_query
 
 log = logging.getLogger("trader_core.live_transport")
 
@@ -51,6 +64,8 @@ HL_INFO = "https://api.hyperliquid.xyz/info"
 LIGHTER_WS = "wss://mainnet.zklighter.elliot.ai/stream?readonly=true"
 LIGHTER_REST = "https://mainnet.zklighter.elliot.ai/api/v1"
 WS_URLS = {VenueId.ARCUS: ARCUS_WS, VenueId.HYPERLIQUID: HL_WS, VenueId.LIGHTER: LIGHTER_WS}
+KRAKEN_REST = "https://api.kraken.com/0/public"                  # public market data only (Sprint 5A peg feed)
+TICK_MS = 250
 
 BACKOFF_BASE_MS = 1_000
 BACKOFF_CAP_MS = 30_000
@@ -120,6 +135,9 @@ class SessionStats:
     adapter_reconnects: int = 0
     conn_errors: int = 0
     unexpected_errors: int = 0
+    ticks: int = 0
+    rest_reconciles: int = 0
+    rest_reconcile_errors: int = 0
     last_error: str = ""
     sent_log: list[str] = field(default_factory=list)       # every client text frame (audit trail; capped)
 
@@ -129,7 +147,7 @@ class VenueSession:
 
     def __init__(self, venue: VenueId, aggregator: MultiVenueAggregator, clock: Clock, *, url: str | None = None,
                  store: Any = None, frame_tap: FrameTap | None = None, event_tap: EventTap | None = None,
-                 backoff: Backoff | None = None) -> None:
+                 backoff: Backoff | None = None, reconcile: "RestReconcile | None" = None) -> None:
         if venue not in aggregator.adapters:
             raise ValueError(f"aggregator has no adapter for {venue.name}")
         self.venue, self.agg, self.clock = venue, aggregator, clock
@@ -138,6 +156,7 @@ class VenueSession:
         self.store, self.frame_tap, self.event_tap = store, frame_tap, event_tap
         self.backoff = backoff or Backoff()
         self.stats = SessionStats()
+        self.reconcile = reconcile
 
     # ------------------------------------------------------------------ helpers
     def _event(self, kind: str, detail: str, level: str = "INFO") -> None:
@@ -197,23 +216,44 @@ class VenueSession:
             for msg in self.agg.on_connected(self.venue):
                 await self._send(ws, msg)
             self._event("connected", self.url)
-            last_ping = last_rx = now
-            while not stop.is_set():
-                now = self.clock.now_ms()
-                if now - last_rx > ka.watchdog_ms:
-                    self.stats.watchdog_reconnects += 1
-                    raise ReconnectRequested(f"watchdog: no frame for {now - last_rx} ms > {ka.watchdog_ms} ms")
-                if ka.json_ping_interval_ms is not None and ka.json_ping_message is not None \
-                        and now - last_ping >= ka.json_ping_interval_ms:
-                    await ws.send(ka.json_ping_message)
-                    self.stats.json_pings += 1
-                    last_ping = now
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=RECV_POLL_MS / 1000)
-                except asyncio.TimeoutError:
-                    continue
-                last_rx = self.clock.now_ms()
-                await self._on_raw(ws, raw, last_rx)
+            last_ping = last_rx = last_tick = now
+            queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+            rtask = (asyncio.create_task(self.reconcile.run(self.clock, stop, queue, self._event),
+                                         name=f"reconcile.{self.venue.value}")
+                     if self.reconcile is not None else None)
+            try:
+                await self._loop(ws, stop, ka, queue, last_ping, last_rx, last_tick)
+            finally:
+                if rtask is not None:
+                    rtask.cancel()
+                    await asyncio.gather(rtask, return_exceptions=True)
+
+    async def _loop(self, ws: Any, stop: asyncio.Event, ka: Any, queue: "asyncio.Queue[tuple[str, Any]]",
+                    last_ping: int, last_rx: int, last_tick: int) -> None:
+        while not stop.is_set():
+            now = self.clock.now_ms()
+            if now - last_tick >= TICK_MS:
+                last_tick = now
+                self.stats.ticks += 1
+                await self._process(ws, self.agg.on_tick(self.venue))
+            while not queue.empty():
+                coin, body = queue.get_nowait()
+                self.stats.rest_reconciles += 1
+                await self._process(ws, self.agg.on_rest_snapshot(self.venue, coin, body))
+            if now - last_rx > ka.watchdog_ms:
+                self.stats.watchdog_reconnects += 1
+                raise ReconnectRequested(f"watchdog: no frame for {now - last_rx} ms > {ka.watchdog_ms} ms")
+            if ka.json_ping_interval_ms is not None and ka.json_ping_message is not None \
+                    and now - last_ping >= ka.json_ping_interval_ms:
+                await ws.send(ka.json_ping_message)
+                self.stats.json_pings += 1
+                last_ping = now
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=RECV_POLL_MS / 1000)
+            except asyncio.TimeoutError:
+                continue
+            last_rx = self.clock.now_ms()
+            await self._on_raw(ws, raw, last_rx)
 
     async def _on_raw(self, ws: Any, raw: Any, recv_ms: int) -> None:
         text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
@@ -231,7 +271,9 @@ class VenueSession:
             self.frame_tap(self.venue, recv_ms, text, msg)
         if not isinstance(msg, dict):
             return
-        res = self.agg.on_message(self.venue, msg)
+        await self._process(ws, self.agg.on_message(self.venue, msg))
+
+    async def _process(self, ws: Any, res: FeedResult) -> None:
         for out in res.outgoing:
             await self._send(ws, out)
         for kind, sym, detail in res.events:
@@ -241,17 +283,115 @@ class VenueSession:
             raise ReconnectRequested("adapter requested a fresh connection")
 
 
+RestFetch = Callable[[str], Awaitable[Any]]                      # coin -> decoded l2Book body
+
+
+class RestReconcile:
+    """Sprint 5A: periodic read-only REST book snapshots for one session (HL ``l2Book``). The comparison is pure
+    (``HyperliquidAdapter.reconcile_snapshot``); this only schedules the POSTs and queues the bodies for the session
+    loop (which owns the websocket and the reconnect decision)."""
+
+    def __init__(self, coins: tuple[str, ...], fetch: RestFetch | None = None,
+                 every_ms: int = HL_RECONCILE_EVERY_MS) -> None:
+        self.coins, self.every_ms = coins, every_ms
+        self.fetch = fetch or hl_l2book_fetcher()
+        self.errors = 0
+        self.fetched = 0
+
+    async def run(self, clock: Clock, stop: asyncio.Event, queue: "asyncio.Queue[tuple[str, Any]]",
+                  event: Callable[..., None]) -> None:
+        if not self.coins:
+            return
+        gap = max(1, self.every_ms // len(self.coins))           # stagger the coins across the period
+        await sleep_ms(stop, gap)
+        i = 0
+        while not stop.is_set():
+            coin = self.coins[i % len(self.coins)]
+            i += 1
+            try:
+                body = await self.fetch(coin)
+                self.fetched += 1
+                queue.put_nowait((coin, body))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:                              # noqa: BLE001 — REST failure never kills the feed
+                self.errors += 1
+                event("reconcile_fetch_failed", f"{coin}: {type(exc).__name__}: {exc}"[:300], "WARNING")
+            await sleep_ms(stop, gap)
+
+
+def hl_l2book_fetcher(url: str = "") -> RestFetch:
+    """POST ``{"type": "l2Book", "coin": c}`` to the HL info endpoint (read-only, unauthenticated)."""
+    target = url or HL_INFO
+
+    async def fetch(coin: str) -> Any:
+        async with aiohttp.ClientSession() as s:
+            async with s.post(target, json={"type": "l2Book", "coin": coin},
+                              timeout=aiohttp.ClientTimeout(total=REST_TIMEOUT_S)) as r:
+                r.raise_for_status()
+                return loads(await r.read())
+    return fetch
+
+
+class PegPoller:
+    """Sprint 5A: Kraken public ``Ticker`` poll (30 s) into a pure :class:`PegFeed`. Never raises; a failure is a
+    WARNING event + DEGRADED feed. ``fetch`` is injectable (offline tests)."""
+
+    def __init__(self, feed: PegFeed, clock: Clock, *, fetch: Callable[[], Awaitable[Any]] | None = None,
+                 event_tap: Callable[[str, str, str], None] | None = None) -> None:
+        self.feed, self.clock = feed, clock
+        self.fetch = fetch or kraken_ticker_fetcher()
+        self.event_tap = event_tap
+        self._seen = 0
+
+    def _flush_events(self) -> None:
+        for _ts, level, kind, detail in self.feed.events[self._seen:]:
+            (log.warning if level == "WARNING" else log.info)("peg %s: %s", kind, detail)
+            if self.event_tap is not None:
+                self.event_tap(level, kind, detail)
+        self._seen = len(self.feed.events)
+
+    async def poll_once(self) -> None:
+        try:
+            body = await self.fetch()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:                                  # noqa: BLE001 — degrade, never crash
+            self.feed.on_failure(f"{type(exc).__name__}: {exc}", self.clock.now_ms())
+        else:
+            self.feed.on_body(body, self.clock.now_ms())
+        self._flush_events()
+
+    async def run(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            if self.feed.due(self.clock.now_ms()):
+                await self.poll_once()
+            await sleep_ms(stop, RECV_POLL_MS)
+
+
+def kraken_ticker_fetcher(base: str = "") -> Callable[[], Awaitable[Any]]:
+    """GET ``/0/public/Ticker?pair=USDCUSD,USDTUSD,USDGUSD`` (public market data, no key)."""
+    url = f"{base or KRAKEN_REST}/Ticker?pair={kraken_ticker_query()}"
+
+    async def fetch() -> Any:
+        async with aiohttp.ClientSession() as s:
+            return await _get_json(s, url)
+    return fetch
+
+
 class LiveTransport:
     """Runs one :class:`VenueSession` per configured venue until ``stop`` is set (per-venue fault isolation)."""
 
     def __init__(self, aggregator: MultiVenueAggregator, clock: Clock, *, store: Any = None,
                  frame_tap: FrameTap | None = None, event_tap: EventTap | None = None,
                  urls: dict[VenueId, str] | None = None, venues: tuple[VenueId, ...] | None = None,
-                 backoff_factory: Callable[[], Backoff] | None = None) -> None:
+                 backoff_factory: Callable[[], Backoff] | None = None,
+                 reconcile: dict[VenueId, RestReconcile] | None = None) -> None:
         chosen = venues if venues is not None else tuple(aggregator.adapters)
         self.sessions = {v: VenueSession(v, aggregator, clock, url=(urls or {}).get(v), store=store,
                                          frame_tap=frame_tap, event_tap=event_tap,
-                                         backoff=backoff_factory() if backoff_factory else None) for v in chosen}
+                                         backoff=backoff_factory() if backoff_factory else None,
+                                         reconcile=(reconcile or {}).get(v)) for v in chosen}
 
     async def run(self, stop: asyncio.Event) -> None:
         tasks = [asyncio.create_task(s.run(stop), name=f"live.{v.value}") for v, s in self.sessions.items()]
@@ -298,5 +438,6 @@ async def fetch_spec_bodies(clock: Clock, hl_dexes: tuple[str, ...] = ("", "io")
     return SpecBodies(clock.now_ms(), arcus, dict(zip(hl_dexes, metas)), spot, lighter)
 
 
-__all__ = ["ARCUS_WS", "HL_WS", "LIGHTER_WS", "Backoff", "LiveTransport", "ReconnectRequested", "SessionStats",
-           "SpecBodies", "VenueSession", "fetch_spec_bodies", "sleep_ms"]
+__all__ = ["ARCUS_WS", "HL_WS", "KRAKEN_REST", "LIGHTER_WS", "Backoff", "LiveTransport", "PegPoller", "ReconnectRequested",
+           "RestReconcile", "SessionStats", "SpecBodies", "VenueSession", "fetch_spec_bodies", "hl_l2book_fetcher",
+           "kraken_ticker_fetcher", "sleep_ms"]

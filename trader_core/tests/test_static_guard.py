@@ -25,7 +25,9 @@ def test_src_is_scanned() -> None:
             "arcus.py", "hyperliquid.py", "lighter.py", "base.py", "live_transport.py", "registry_sync.py",
             "hl_format.py", "presets.py", "instruments.py",
             # Sprint 4B
-            "oms.py", "oms_store.py", "positions.py", "coordinator.py", "paper_exchange.py", "replay.py"} <= names
+            "oms.py", "oms_store.py", "positions.py", "coordinator.py", "paper_exchange.py", "replay.py",
+            # Sprint 5A
+            "peg_feed.py", "exec_base.py", "dead_man_switch.py", "live_paper.py"} <= names
 
 
 def test_no_float_anywhere_in_src() -> None:
@@ -61,9 +63,38 @@ BANNED = re.compile(r"placeOrder|cancelOrder|scheduleCancel|private_?key|signing
 NETWORK_MODULES = {"websockets", "aiohttp", "requests", "httpx", "socket", "urllib", "http", "ssl", "asyncio.streams"}
 
 
+# Sprint 5A: exec_base.py must NAME secret-bearing field names in order to redact them from logs. That one marked
+# block (and nothing else) is exempt from BANNED; test_sensitive_block_is_data_only proves it holds only string data.
+SENSITIVE_BEGIN = "# --- BEGIN SENSITIVE FIELD NAMES"
+SENSITIVE_END = "# --- END SENSITIVE FIELD NAMES ---"
+
+
+def _guard_text(path: pathlib.Path) -> str:
+    text = path.read_text()
+    if path.name == "exec_base.py" and path.parent.name == "trader_core":
+        a, b = text.index(SENSITIVE_BEGIN), text.index(SENSITIVE_END)
+        assert text.count(SENSITIVE_BEGIN) == 1 and text.count(SENSITIVE_END) == 1 and a < b
+        text = text[:a] + text[b + len(SENSITIVE_END):]
+    else:
+        assert SENSITIVE_BEGIN not in text, f"allow-list marker outside exec_base.py: {path}"
+    return text
+
+
+def test_sensitive_block_is_data_only() -> None:
+    path = ROOT / "src" / "trader_core" / "exec_base.py"
+    text = path.read_text()
+    block = text[text.index(SENSITIVE_BEGIN):text.index(SENSITIVE_END)]
+    body = ast.parse("\n".join(block.splitlines()[1:])).body
+    assert len(body) == 1 and isinstance(body[0], ast.AnnAssign)
+    assert isinstance(body[0].target, ast.Name) and body[0].target.id == "SENSITIVE_KEY_PATTERNS"
+    val = body[0].value
+    assert isinstance(val, ast.Tuple) and val.elts
+    assert all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in val.elts)
+
+
 def test_read_only_no_keys_no_transactions_no_network() -> None:
     for path in SRC + SCRIPTS:
-        text = path.read_text()
+        text = _guard_text(path)
         hits = [m.group(0) for m in BANNED.finditer(text)]
         assert not hits, f"{path}: {hits}"
     for path in SRC:
@@ -102,7 +133,9 @@ def test_runtime_decimal_guards_refuse_float() -> None:
 PURE_MODULES = {"models.py", "evaluator.py", "risk.py", "registry.py", "registry_sync.py", "hl_format.py", "presets.py",
                 "aggregator.py", "dec.py", "clock.py", "instruments.py",
                 # Sprint 4B: execution stack is Sans-I/O too (no network, no file I/O, no storage import)
-                "oms.py", "positions.py", "coordinator.py", "paper_exchange.py", "replay.py"}
+                "oms.py", "positions.py", "coordinator.py", "paper_exchange.py", "replay.py",
+                # Sprint 5A: peg parsing, execution interface/guard, DMS manager and the live-paper engine
+                "peg_feed.py", "exec_base.py", "dead_man_switch.py", "live_paper.py"}
 ASYNCIO_NET_ATTRS = {"open_connection", "start_server", "create_connection", "create_datagram_endpoint",
                      "sock_connect", "getaddrinfo", "open_unix_connection", "start_unix_server", "create_server"}
 
@@ -170,7 +203,8 @@ def test_paper_exchange_is_the_only_gateway_implementation() -> None:
 
 
 def test_execution_stack_never_touches_transport_or_network() -> None:
-    for name in ("oms.py", "oms_store.py", "positions.py", "coordinator.py", "paper_exchange.py", "replay.py"):
+    for name in ("oms.py", "oms_store.py", "positions.py", "coordinator.py", "paper_exchange.py", "replay.py",
+                 "exec_base.py", "dead_man_switch.py", "live_paper.py", "peg_feed.py"):
         path = next(p for p in SRC if p.name == name)
         mods = _imports(ast.parse(path.read_text()))
         assert not {m.split(".")[0] for m in mods} & NETWORK_MODULES, name
@@ -185,3 +219,52 @@ def test_oms_refuses_orders_without_risk_approval_static() -> None:
     text = next(p for p in SRC if p.name == "oms.py").read_text()
     reserve = text[text.index("    def reserve("):text.index("    # ------------------------------------------------------------------ submit")]
     assert "RiskNotApproved" in reserve and "decision.approved" in reserve and "risk_ref" in reserve
+
+
+# ------------------------------------------------------------------ Sprint 5A: signing / binary / script boundaries
+SIGNING_MODULES = {"nacl", "eth_account", "eth_keys", "eth_keyfile", "coincurve", "ecdsa", "cryptography", "Crypto",
+                   "Cryptodome", "hmac", "secp256k1", "bip_utils", "mnemonic", "ctypes", "cffi", "web3", "solders",
+                   "lighter", "hyperliquid", "starknet_py", "py_ecc"}
+BINARY_SUFFIXES = {".so", ".dylib", ".dll", ".pyd"}
+
+
+def test_no_signing_libraries_imported() -> None:
+    for path in SRC + SCRIPTS + sorted((ROOT / "tests").rglob("*.py")):
+        mods = {m.split(".")[0] for m in _imports(ast.parse(path.read_text()))}
+        assert not mods & SIGNING_MODULES, f"{path}: {mods & SIGNING_MODULES}"
+
+
+def test_no_binary_libraries_in_tree() -> None:
+    skip = {".venv", ".git", "__pycache__", ".pytest_cache", "node_modules"}
+    bad = [p for p in ROOT.rglob("*") if p.is_file() and p.suffix.lower() in BINARY_SUFFIXES
+           and not skip & set(p.relative_to(ROOT).parts)]
+    assert not bad, bad
+
+
+def test_scripts_never_import_network_modules_directly() -> None:
+    """Scripts reach the network only through trader_core.live_transport (one audited module)."""
+    for path in SCRIPTS:
+        mods = {m.split(".")[0] for m in _imports(ast.parse(path.read_text()))}
+        assert not mods & NETWORK_MODULES, f"{path}: {mods & NETWORK_MODULES}"
+
+
+def test_execution_adapter_is_protocol_only() -> None:
+    """Sprint 5A defines the async ExecutionAdapter interface but ships NO concrete implementation in src."""
+    impls = []
+    for path in SRC:
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ClassDef):
+                methods = {n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+                if {"submit_order", "cancel_order", "set_dead_man_switch"} & methods:
+                    impls.append((path.name, node.name))
+    assert impls == [("exec_base.py", "ExecutionAdapter")], impls
+
+
+def test_live_paper_script_has_no_order_path_to_network() -> None:
+    """run_live_paper.py wires the OMS to PaperExchange only; the transport it imports is read-only market data."""
+    text = (ROOT / "scripts" / "run_live_paper.py").read_text()
+    mods = _imports(ast.parse(text))
+    assert "trader_core.paper_exchange" in mods or "trader_core.live_paper" in mods
+    assert "trader_core.exec_base" in mods          # only for install_redaction
+    live = (ROOT / "src" / "trader_core" / "live_paper.py").read_text()
+    assert "PaperExchange(" in live and "LIVE-BOOK PAPER / SIMULATED" in live

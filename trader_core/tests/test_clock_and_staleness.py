@@ -58,7 +58,7 @@ def test_arcus_behind_heartbeats_do_not_refresh_and_stall_rebuilds_after_5s() ->
     assert w.agg.health(A, "BTC") is VenueHealth.STALE              # 4.75 s unproven
     w.clock.advance(500)
     res = w.agg.on_message(A, arcus_hb("BTC-USD", seq + 30, *book))  # 5 s behind + seq advancing -> rebuild
-    assert res.reconnect and "BTC-USD" in res.invalidated
+    assert not res.reconnect and "BTC-USD" in res.invalidated and res.outgoing    # Sprint 5A: market rebuild
     assert w.agg.health(A, "BTC") is VenueHealth.NOT_READY
     assert w.arcus.markets["BTC-USD"].stall_rebuilds == 1
     assert w.agg.health(A, "NVDA") is VenueHealth.STALE              # not proven either, but not rebuilt

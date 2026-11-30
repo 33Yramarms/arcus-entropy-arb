@@ -124,11 +124,12 @@ def test_every_reject_code_at_once_including_kill_switch() -> None:
     w.agg.on_disconnected(L)                                   # Lighter leg UNHEALTHY
     pf = PortfolioState(MappingProxyType({A: D(10)}), D(500), 5)
     eng.pause_pair(PAIR_ARCUS_LIGHTER, "hedge leg rejected", symbol="BTC")       # Sprint 4B: PAIR_PAUSED
+    eng.block_venue_opens(A, "dead man's switch renewal failed twice")           # Sprint 5A: VENUE_OPENS_BLOCKED
     it = _intent(pair=PAIR_ARCUS_LIGHTER, buy=A, sell=L, notional="200", sell_notional="150", slip="3",
                  ts=w.clock.now_ms() + 1)
     d = eng.evaluate(it, w.agg.state(), pf)
     assert d.reject_reasons[0] == "KILL_SWITCH" and not d.approved
-    # 15 codes in one go (all but VENUE_NOT_READY and the order-level NOT_RISK_REDUCING, covered below)
+    # 16 codes in one go (all but VENUE_NOT_READY and the order-level NOT_RISK_REDUCING, covered below)
     assert set(d.reject_reasons) == {c.value for c in RejectCode} - {"VENUE_NOT_READY", "NOT_RISK_REDUCING"}
     w.agg.on_message(H, {"channel": "l2", "data": {"s": {"coin": "BTC", "time": 1, "levels": [
         [{"px": "0", "sz": "1"}], [{"px": "2", "sz": "1"}]]}}})                          # HL BTC -> NOT_READY

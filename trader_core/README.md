@@ -78,11 +78,33 @@ uv run python scripts/run_paper_replay.py --synthetic --duration-s 600          
   only L1 + total depth per ~5 s, so the replay rebuilds an L1-anchored synthetic ladder (depth × haircut 0.1) and
   holds each sample until the next.
 
+## Sprint 5A — live-book paper, feed hardening, testnet safety base (still ZERO keys / ZERO orders)
+
+* `scripts/run_live_paper.py`: live read-only WS → Aggregator → Evaluator → RiskEngine → Coordinator → OMS →
+  PaperExchange matching against the CURRENT live L2 books (engine: `src/trader_core/live_paper.py`, pure). Output =
+  the 4B files (`paper_report.md/.json`, `orders.jsonl`, `coordinator_events.jsonl`, `paper_oms.sqlite`), labelled
+  **LIVE-BOOK PAPER / SIMULATED**; `theoretical_*` vs `simulated_*` kept separate; extra `live_book_stats`
+  (partial-fill rate, maker timeout-cancel rate, Lighter cancel-race counts). `--record-frames` + `--from-recording`
+  replay a session offline (FakeClock). Smoke: `reports/live_paper_us_box_100s_smoke/` (US box, 100 s, after US RTH).
+* MAX_CONSECUTIVE_LOSSES is judged by the RiskEngine on NET realised PnL after explicit fees (`RoundTripResult`).
+* Peg feed: Kraken public `Ticker` (USDCUSD / USDTZUSD / USDGUSD, mid of best bid/ask, 30 s) → `PegFeed` (pure) →
+  RiskEngine `max_stablecoin_depeg_bps`; failure → DEGRADED + WARNING, last good snapshot ages out (fail closed).
+* HL: 60 s REST `l2Book` reconciliation of the top 10 levels, time-aligned to the diff stream; mismatch →
+  invalidate + unsubscribe/subscribe of that coin. Arcus: integrity failures rebuild ONE market
+  (unsubscribe → subscribe); full reconnect only after > 3 rebuilds of a market (or > 8 on the connection) in 60 s.
+* `exec_base.py`: async `ExecutionAdapter` Protocol (no implementation), error taxonomy, `EnvironmentGuard`
+  (testnet only; mainnet hosts / chain 304 / 466324 hard-denied), log `RedactingFilter`.
+* `dead_man_switch.py`: `DeadManSwitchManager` (20 s refresh, 60 s window, 2 consecutive failures → RiskEngine
+  `VENUE_OPENS_BLOCKED` for that venue, risk-reducing orders still allowed; Lighter needs its own `dms_key_slot`).
+
 ## Unverified / TODO
 
 * HL minimum order value is not published (REST / docs): `$10` kept as working value — `TODO: VERIFY_FROM_DOCS`.
 * Lighter `multiplier` meaning (all 1) — `# TODO: VERIFY_FROM_DOCS`; registry requires multiplier == 1.
-* Stablecoin peg source (USDG / USDC quote feed) — the risk engine takes `StablecoinPegState` from the caller.
+* Stablecoin peg source: Kraken public Ticker (Sprint 5A); a single reference venue — second source TBD.
+* Sprint 5A: HL REST `time` vs WsL2Diff `t` on one clock; Arcus 10 s per-market silence threshold; Lighter scheduled
+  cancel-all parameters / bounds and whether the DMS key must be non-whitelisted; HL schedule-cancel time unit;
+  per-venue rate-limit codes — all `TODO: VERIFY_FROM_DOCS` / [待实测确认].
 * Arcus books on ONE socket for all markets (Sprint 2 used one per market): clean in the 181 s smoke, longer runs TBD.
 * Latency penalty coefficient, slippage per trade and risk limits are placeholders until calibrated.
 * Sprint 4B: Arcus `goodTilTime` "≥ 1 month" modelled as 30 days; Lighter GTT taker bump assumed = taker bump; min

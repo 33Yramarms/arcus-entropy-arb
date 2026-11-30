@@ -1,0 +1,21 @@
+{"t_ms": 10009, "group": "g-SNDK:arcus-lighter:1796073233401:1", "kind": "opened", "detail": "MAKER_TAKER qty=5.6016"}
+{"t_ms": 20616, "group": "g-SNDK:arcus-lighter:1796073233401:1", "kind": "group OPENING->ABORTED", "detail": "primary not filled"}
+{"t_ms": 25052, "group": "g-SNDK:arcus-lighter:1796073248444:2", "kind": "opened", "detail": "MAKER_TAKER qty=5.5997"}
+{"t_ms": 26029, "group": "g-SNDK:arcus-lighter:1796073248444:2", "kind": "group OPENING->OPEN", "detail": "hedged"}
+{"t_ms": 40079, "group": "g-SNDK:arcus-lighter:1796073248444:2", "kind": "group OPEN->CLOSING", "detail": "close requested"}
+{"t_ms": 40093, "group": "g-NVDA:arcus-lighter:1796073263487:3", "kind": "opened", "detail": "MAKER_TAKER qty=3.297"}
+{"t_ms": 40695, "group": "g-SNDK:arcus-lighter:1796073248444:2", "kind": "group CLOSING->CLOSED", "detail": "flat"}
+{"t_ms": 40696, "group": "g-SNDK:arcus-lighter:1796073248444:2", "kind": "round_trip", "detail": "gross=-0.135884 fees=0.224746759350 net=-0.360630759350 loss_streak=1"}
+{"t_ms": 46176, "group": "g-NVDA:arcus-lighter:1796073263487:3", "kind": "group OPENING->OPEN", "detail": "hedged"}
+{"t_ms": 55111, "group": "g-NVDA:arcus-lighter:1796073263487:3", "kind": "group OPEN->CLOSING", "detail": "close requested"}
+{"t_ms": 55121, "group": "g-SNDK:arcus-lighter:1796073278513:4", "kind": "opened", "detail": "MAKER_TAKER qty=5.6060"}
+{"t_ms": 55725, "group": "g-NVDA:arcus-lighter:1796073263487:3", "kind": "group CLOSING->CLOSED", "detail": "flat"}
+{"t_ms": 55729, "group": "g-NVDA:arcus-lighter:1796073263487:3", "kind": "round_trip", "detail": "gross=-0.029673 fees=0.22494359475 net=-0.25461659475 loss_streak=2"}
+{"t_ms": 65727, "group": "g-SNDK:arcus-lighter:1796073278513:4", "kind": "group OPENING->ABORTED", "detail": "primary not filled"}
+{"t_ms": 70143, "group": "g-SNDK:arcus-lighter:1796073293536:5", "kind": "opened", "detail": "MAKER_TAKER qty=5.6028"}
+{"t_ms": 72322, "group": "g-SNDK:arcus-lighter:1796073293536:5", "kind": "group OPENING->OPEN", "detail": "hedged"}
+{"t_ms": 85196, "group": "g-SNDK:arcus-lighter:1796073293536:5", "kind": "group OPEN->CLOSING", "detail": "close requested"}
+{"t_ms": 85208, "group": "g-NVDA:arcus-lighter:1796073308602:6", "kind": "opened", "detail": "MAKER_TAKER qty=3.300"}
+{"t_ms": 85809, "group": "g-SNDK:arcus-lighter:1796073293536:5", "kind": "group CLOSING->CLOSED", "detail": "flat"}
+{"t_ms": 85810, "group": "g-SNDK:arcus-lighter:1796073293536:5", "kind": "round_trip", "detail": "gross=-0.204264 fees=0.2247117633 net=-0.4289757633 loss_streak=3"}
+{"t_ms": 95819, "group": "g-NVDA:arcus-lighter:1796073308602:6", "kind": "group OPENING->ABORTED", "detail": "primary not filled"}

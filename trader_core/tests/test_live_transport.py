@@ -164,9 +164,15 @@ def test_lighter_gap_sends_resubscribe_frames(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_adapter_reconnect_request_and_connection_errors_reconnect_with_backoff(monkeypatch) -> None:
-    gap = arcus_delta("BTC-USD", 50)                               # live book seq 11 -> 50: gap -> reconnect
+    # Sprint 5A: a single gap only rebuilds the market; > ARCUS_MARKET_RESUB_LIMIT (3) rebuilds of the same market
+    # inside 60 s escalate to a full reconnect
+    storm = [arcus_delta("BTC-USD", 50)]                           # live book seq 11 -> 50: gap -> rebuild 1
+    for i in range(3):
+        base = 100 * (i + 1)
+        storm += [arcus_book("BTC-USD", base, ladder("59999", "1"), ladder("60001", "1", down=False)),
+                  arcus_delta("BTC-USD", base + 1), arcus_delta("BTC-USD", base + 9)]    # rebuilds 2..4
     s = _healthy_scripts()
-    s[lt.ARCUS_WS] = [s[lt.ARCUS_WS][0] + [gap], OSError("connection refused"),
+    s[lt.ARCUS_WS] = [s[lt.ARCUS_WS][0] + storm, OSError("connection refused"),
                       [arcus_book("BTC-USD", 60, ladder("59999", "1"), ladder("60001", "1", down=False)),
                        arcus_delta("BTC-USD", 61)]]
     fc = FakeConnect(s)

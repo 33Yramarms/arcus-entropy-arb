@@ -75,13 +75,15 @@ def test_arcus_baseline_is_provisional_until_a_contiguous_delta() -> None:
     assert a.book_view("BTC-USD", "BTC").bids[0] == OrderLevel(D(100), D(2))
 
 
-def test_arcus_strict_seq_plus_one_duplicate_ignored_gap_reconnects() -> None:
+def test_arcus_strict_seq_plus_one_duplicate_ignored_gap_rebuilds_market() -> None:
     a = _arcus()
     a.handle(arcus_delta("BTC-USD", 11), T0)
     dup = a.handle(arcus_delta("BTC-USD", 11, [("100", "9")]), T0)
     assert dup.updated == () and a.books()["BTC-USD"].bids[D(100)] == D(1)   # never applied twice
     gap = a.handle(arcus_delta("BTC-USD", 13), T0)
-    assert gap.reconnect and gap.error and gap.invalidated == ("BTC-USD",)
+    # Sprint 5A: a gap rebuilds ONLY that market in place (unsubscribe -> subscribe), no full reconnect
+    assert not gap.reconnect and gap.error and gap.invalidated == ("BTC-USD",)
+    assert [m["type"] for m in gap.outgoing] == ["unsubscribe", "unsubscribe", "subscribe", "subscribe"]
     assert not a.books()["BTC-USD"].valid and a.markets["BTC-USD"].gaps == 1
 
 
@@ -95,20 +97,20 @@ def test_arcus_first_delta_skip_rebuilds_from_l2orderbook_with_buffer() -> None:
     assert set(a.books()["BTC-USD"].bids) == {D(100), D(99), D(98)}
 
 
-def test_arcus_heartbeat_mismatch_invalidates_and_reconnects() -> None:
+def test_arcus_heartbeat_mismatch_invalidates_and_rebuilds_market() -> None:
     a = _arcus()
     a.handle(arcus_delta("BTC-USD", 11), T0)
     r = a.handle(arcus_hb("BTC-USD", 11, [("100", "5")], [("101", "1")]), T0 + 1)
-    assert r.reconnect and not a.books()["BTC-USD"].valid and a.markets["BTC-USD"].hb_mismatch == 1
+    assert not r.reconnect and r.outgoing and not a.books()["BTC-USD"].valid and a.markets["BTC-USD"].hb_mismatch == 1
 
 
 def test_arcus_rejects_bad_levels_on_both_paths() -> None:
     a = ArcusAdapter(["BTC-USD"])
     r = a.handle(arcus_book("BTC-USD", 1, [("-1", "1")], [("101", "1")]), T0)
-    assert r.reconnect and not a.books()["BTC-USD"].valid
+    assert r.invalidated == ("BTC-USD",) and r.outgoing and not a.books()["BTC-USD"].valid
     a = _arcus()
     r = a.handle(arcus_delta("BTC-USD", 11, [("100", "-2")]), T0)
-    assert r.reconnect and not a.books()["BTC-USD"].valid
+    assert r.invalidated == ("BTC-USD",) and r.outgoing and not a.books()["BTC-USD"].valid
 
 
 # ------------------------------------------------------------------------------------------------ Hyperliquid

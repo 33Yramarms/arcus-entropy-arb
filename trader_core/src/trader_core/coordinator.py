@@ -53,7 +53,7 @@ from trader_core.models import (ExecutionMode, Opportunity, Pair, RiskDecision, 
 from trader_core.oms import (ARCUS_MIN_GTT_AHEAD_MS, GroupRecord, LegRole, OrderManager, OrderRequest, OrderSnapshot, OrderStatus, OrderType,
                              TimeInForce, lighter_order_expiry)
 from trader_core.registry import InstrumentRegistry
-from trader_core.risk import PortfolioState, RiskEngine, StablecoinPegState
+from trader_core.risk import PortfolioState, RiskEngine, RoundTripResult, StablecoinPegState
 
 
 class Flow(StrEnum):
@@ -163,15 +163,24 @@ class PairCoordinator:
             g.status = status
             self._persist(g)
             if status in (GroupStatus.CLOSED, GroupStatus.FLATTENED):
-                pnl = self.group_realized_pnl(g)
-                self.consecutive_losses = self.consecutive_losses + 1 if pnl < ZERO else 0
+                # Sprint 5A: the loss streak lives in the RiskEngine and is judged on NET PnL after explicit fees
+                gross, fees = self.group_pnl_breakdown(g)
+                streak = self.risk.record_round_trip(RoundTripResult(g.group_id, gross, fees))
+                self.consecutive_losses = streak
+                self._log(g, "round_trip", f"gross={gross} fees={fees} net={gross - fees} loss_streak={streak}")
+
+    def group_pnl_breakdown(self, g: _Group) -> tuple[Decimal, Decimal]:
+        """(gross price PnL, explicit fees) of a group, USD: gross = Σ sell notional − Σ buy notional."""
+        gross = fees = ZERO
+        for o in self._orders(g):
+            gross += -Decimal(o.request.side.sign) * o.filled_notional
+            fees += o.fees_usd
+        return gross, fees
 
     def group_realized_pnl(self, g: _Group) -> Decimal:
-        """SIMULATED realised PnL of a FLAT group: Σ sell notional − Σ buy notional − fees (USD)."""
-        cash = ZERO
-        for o in self._orders(g):
-            cash += -Decimal(o.request.side.sign) * o.filled_notional - o.fees_usd
-        return cash
+        """SIMULATED NET realised PnL of a FLAT group: Σ sell notional − Σ buy notional − explicit fees (USD)."""
+        gross, fees = self.group_pnl_breakdown(g)
+        return gross - fees
 
     def marks(self, state: AggregatorState | None = None) -> dict[tuple[VenueId, str], Decimal]:
         st = state or self.state_fn()
@@ -181,7 +190,8 @@ class PairCoordinator:
         return dict(self._marks)
 
     def portfolio(self, state: AggregatorState | None = None) -> PortfolioState:
-        return self.oms.positions.portfolio_state(self.marks(state), self.consecutive_losses)
+        return self.oms.positions.portfolio_state(self.marks(state), max(self.consecutive_losses,
+                                                                          self.risk.consecutive_losses))
 
     def _expiry(self, venue: VenueId, tif: TimeInForce, now: int) -> int:
         if venue is VenueId.LIGHTER:

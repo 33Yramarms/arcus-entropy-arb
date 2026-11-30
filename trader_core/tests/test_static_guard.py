@@ -23,7 +23,9 @@ def test_src_is_scanned() -> None:
     names = {p.name for p in SRC}
     assert {"clock.py", "models.py", "registry.py", "aggregator.py", "evaluator.py", "risk.py", "storage.py",
             "arcus.py", "hyperliquid.py", "lighter.py", "base.py", "live_transport.py", "registry_sync.py",
-            "hl_format.py", "presets.py", "instruments.py"} <= names
+            "hl_format.py", "presets.py", "instruments.py",
+            # Sprint 4B
+            "oms.py", "oms_store.py", "positions.py", "coordinator.py", "paper_exchange.py", "replay.py"} <= names
 
 
 def test_no_float_anywhere_in_src() -> None:
@@ -98,7 +100,9 @@ def test_runtime_decimal_guards_refuse_float() -> None:
 
 # ------------------------------------------------------------------ Sprint 4A: Sans-I/O boundary
 PURE_MODULES = {"models.py", "evaluator.py", "risk.py", "registry.py", "registry_sync.py", "hl_format.py", "presets.py",
-                "aggregator.py", "dec.py", "clock.py", "instruments.py"}
+                "aggregator.py", "dec.py", "clock.py", "instruments.py",
+                # Sprint 4B: execution stack is Sans-I/O too (no network, no file I/O, no storage import)
+                "oms.py", "positions.py", "coordinator.py", "paper_exchange.py", "replay.py"}
 ASYNCIO_NET_ATTRS = {"open_connection", "start_server", "create_connection", "create_datagram_endpoint",
                      "sock_connect", "getaddrinfo", "open_unix_connection", "start_unix_server", "create_server"}
 
@@ -140,3 +144,44 @@ def test_adapters_and_pure_modules_are_sans_io() -> None:
                 assert node.attr not in ASYNCIO_NET_ATTRS, f"{path}:{node.lineno} uses asyncio network API {node.attr}"
             if isinstance(node, ast.Name):
                 assert node.id not in ("open",) or path.name == "registry_sync.py", f"file I/O in {path}"
+
+
+# ------------------------------------------------------------------ Sprint 4B: execution stack boundaries
+SQLITE_ALLOWED = {"storage.py", "oms_store.py"}          # local file persistence only (never network)
+GATEWAY_METHODS = {"submit", "cancel", "query", "poll"}
+
+
+def test_sqlite_only_in_the_two_stores() -> None:
+    users = {p.name for p in SRC if "sqlite3" in {m.split(".")[0] for m in _imports(ast.parse(p.read_text()))}}
+    assert users == SQLITE_ALLOWED, users
+
+
+def test_paper_exchange_is_the_only_gateway_implementation() -> None:
+    """The OMS talks to an abstract ExchangeGateway; this sprint the ONLY concrete implementation is PaperExchange
+    (no class anywhere else in src implements submit/cancel/query/poll)."""
+    impls = []
+    for path in SRC:
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ClassDef):
+                methods = {n.name for n in node.body if isinstance(n, ast.FunctionDef)}
+                if GATEWAY_METHODS <= methods:
+                    impls.append((path.name, node.name))
+    assert sorted(impls) == [("oms.py", "ExchangeGateway"), ("paper_exchange.py", "PaperExchange")], impls
+
+
+def test_execution_stack_never_touches_transport_or_network() -> None:
+    for name in ("oms.py", "oms_store.py", "positions.py", "coordinator.py", "paper_exchange.py", "replay.py"):
+        path = next(p for p in SRC if p.name == name)
+        mods = _imports(ast.parse(path.read_text()))
+        assert not {m.split(".")[0] for m in mods} & NETWORK_MODULES, name
+        assert "trader_core.live_transport" not in mods, name
+    replay = (ROOT / "scripts" / "run_paper_replay.py").read_text()
+    mods = _imports(ast.parse(replay))
+    assert not {m.split(".")[0] for m in mods} & NETWORK_MODULES and "trader_core.live_transport" not in mods
+
+
+def test_oms_refuses_orders_without_risk_approval_static() -> None:
+    """Every OrderRequest reaches the store only through OrderManager.reserve, which checks the RiskDecision."""
+    text = next(p for p in SRC if p.name == "oms.py").read_text()
+    reserve = text[text.index("    def reserve("):text.index("    # ------------------------------------------------------------------ submit")]
+    assert "RiskNotApproved" in reserve and "decision.approved" in reserve and "risk_ref" in reserve

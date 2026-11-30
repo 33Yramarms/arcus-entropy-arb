@@ -28,6 +28,12 @@ Global layer:
                          ``max_peg_age_ms`` (fail closed). Closing intents (``opens_position=False``) are never
                          blocked by this rule (they reduce exposure). Same-stablecoin pairs (HL↔Lighter) are exempt.
   KILL_SWITCH            global kill switch engaged (hard stop, checked first)
+Pair layer (Sprint 4B):
+  PAIR_PAUSED            the (symbol, pair) — or the pair for every symbol — was paused by the coordinator after a
+                         one-leg failure (hedge rejected / timed out / slippage bound exceeded); manual resume only
+Risk-reducing orders (Sprint 4B, :meth:`RiskEngine.evaluate_risk_reducing`):
+  NOT_RISK_REDUCING      a hedge / repair / emergency / close order that would not strictly move the exposure toward
+                         zero (wrong side, larger than the exposure = over-hedge, or nothing to reduce)
 
 Peg input: :class:`StablecoinPegState` is passed EXPLICITLY as the optional 4th argument of ``evaluate`` (market data
 from an external read-only source chosen by the caller, e.g. a USDG/USDC quote; this package does not fetch it —
@@ -46,7 +52,7 @@ from typing import Any, Mapping
 
 from trader_core.aggregator import AggregatorState
 from trader_core.dec import BPS, ONE, TWO, ZERO
-from trader_core.models import BookView, RiskDecision, TradeIntent, VenueHealth, VenueId
+from trader_core.models import BookView, Pair, RiskDecision, TradeIntent, VenueHealth, VenueId
 from trader_core.registry import VENUE_COLLATERAL, InstrumentRegistry
 
 
@@ -66,6 +72,8 @@ class RejectCode(StrEnum):
     NET_EXPOSURE_LIMIT = "NET_EXPOSURE_LIMIT"
     MAX_CONSECUTIVE_LOSSES = "MAX_CONSECUTIVE_LOSSES"
     STABLECOIN_DEPEG = "STABLECOIN_DEPEG"
+    PAIR_PAUSED = "PAIR_PAUSED"
+    NOT_RISK_REDUCING = "NOT_RISK_REDUCING"
 
 
 LAYER = {RejectCode.KILL_SWITCH: "global", RejectCode.INVALID_INTENT: "input",
@@ -74,7 +82,8 @@ LAYER = {RejectCode.KILL_SWITCH: "global", RejectCode.INVALID_INTENT: "input",
          RejectCode.SLIPPAGE_LIMIT: "pair", RejectCode.INSUFFICIENT_DEPTH: "pair",
          RejectCode.VENUE_POSITION_LIMIT: "global", RejectCode.GROSS_EXPOSURE_LIMIT: "global",
          RejectCode.NET_EXPOSURE_LIMIT: "global", RejectCode.MAX_CONSECUTIVE_LOSSES: "global",
-         RejectCode.STABLECOIN_DEPEG: "global"}
+         RejectCode.STABLECOIN_DEPEG: "global", RejectCode.PAIR_PAUSED: "pair",
+         RejectCode.NOT_RISK_REDUCING: "order"}
 
 
 @dataclass(frozen=True)
@@ -153,6 +162,48 @@ class RiskEngine:
     def __init__(self, limits: RiskLimits, registry: InstrumentRegistry, kill_switch: KillSwitch | None = None) -> None:
         self.limits, self.registry = limits, registry
         self.kill_switch = kill_switch or KillSwitch()
+        self._paused: dict[tuple[str | None, Pair], str] = {}
+
+    # ---- Sprint 4B: pair circuit breaker (set by the coordinator after a one-leg failure)
+    def pause_pair(self, pair: Pair, reason: str, symbol: str | None = None) -> None:
+        """Pause NEW opens on ``pair`` for ``symbol`` (None = every symbol). Idempotent; first reason kept."""
+        self._paused.setdefault((symbol, pair), reason)
+
+    def resume_pair(self, pair: Pair, symbol: str | None = None) -> None:
+        self._paused.pop((symbol, pair), None)
+
+    def pair_pause_reason(self, symbol: str, pair: Pair) -> str | None:
+        return self._paused.get((symbol, pair)) or self._paused.get((None, pair))
+
+    @property
+    def paused_pairs(self) -> Mapping[tuple[str | None, Pair], str]:
+        return MappingProxyType(dict(self._paused))
+
+    def evaluate_risk_reducing(self, decision_id: str, *, venue: VenueId, symbol: str, exposure_before: Decimal,
+                               delta: Decimal, aggregator_state: AggregatorState) -> RiskDecision:
+        """Gate for hedge / repair / emergency / close orders (every order goes through the RiskEngine).
+
+        ``exposure_before`` = the signed base exposure this order is meant to reduce, INCLUDING orders already in
+        flight (hedge: symbol net base after in-flight hedges; flatten / close: the venue position after in-flight
+        reduce-only orders); ``delta`` = signed base change of this order (buy +, sell −). Approved iff the order
+        moves the exposure toward zero WITHOUT crossing it: ``exposure_before != 0``, opposite sign, and
+        ``|delta| <= |exposure_before|`` — the risk-engine side of the "never over-hedge" invariant.
+        Deliberately NOT blocked by the kill switch, pair pause, exposure / loss limits or the depeg breaker: those
+        stop NEW risk; blocking a risk-reducing order would leave a naked leg. Blocked when the venue leg is
+        UNHEALTHY (disconnected / watchdog — the order cannot be trusted to arrive; the coordinator escalates)."""
+        now = aggregator_state.now_ms
+        codes: list[RejectCode] = []
+        details: list[str] = []
+        if aggregator_state.leg_health(venue, symbol) is VenueHealth.UNHEALTHY:
+            codes.append(RejectCode.VENUE_UNHEALTHY)
+            details.append(f"VENUE_UNHEALTHY: {venue.name} {symbol}")
+        reduces = exposure_before != ZERO and delta != ZERO and (exposure_before > ZERO) != (delta > ZERO) \
+            and abs(delta) <= abs(exposure_before)
+        if not reduces:
+            codes.append(RejectCode.NOT_RISK_REDUCING)
+            details.append(f"NOT_RISK_REDUCING: exposure {exposure_before} delta {delta}")
+        return RiskDecision(intent_id=decision_id, approved=not codes, reject_reasons=tuple(c.value for c in codes),
+                            ts_ms=now, details=tuple(details))
 
     def evaluate(self, intent: TradeIntent, aggregator_state: AggregatorState,
                  portfolio_state: PortfolioState, peg_state: StablecoinPegState | None = None) -> RiskDecision:
@@ -194,6 +245,9 @@ class RiskEngine:
         why = self.registry.spec_mismatch_reason(sym, intent.pair)
         if why is not None:
             rej(RejectCode.SPEC_MISMATCH, why)
+        paused = self.pair_pause_reason(sym, intent.pair)
+        if paused is not None and intent.opens_position:
+            rej(RejectCode.PAIR_PAUSED, paused)
         if intent.notional_usd > L.max_notional_per_trade_usd:
             rej(RejectCode.NOTIONAL_LIMIT, f"{intent.notional_usd} > {L.max_notional_per_trade_usd}")
         if intent.expected_slippage_bps > L.max_expected_slippage_bps:

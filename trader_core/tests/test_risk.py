@@ -123,16 +123,21 @@ def test_every_reject_code_at_once_including_kill_switch() -> None:
     w.agg.on_message(A, {"type": "error", "message": "x"})     # 1 Arcus error > 0 allowed
     w.agg.on_disconnected(L)                                   # Lighter leg UNHEALTHY
     pf = PortfolioState(MappingProxyType({A: D(10)}), D(500), 5)
+    eng.pause_pair(PAIR_ARCUS_LIGHTER, "hedge leg rejected", symbol="BTC")       # Sprint 4B: PAIR_PAUSED
     it = _intent(pair=PAIR_ARCUS_LIGHTER, buy=A, sell=L, notional="200", sell_notional="150", slip="3",
                  ts=w.clock.now_ms() + 1)
     d = eng.evaluate(it, w.agg.state(), pf)
     assert d.reject_reasons[0] == "KILL_SWITCH" and not d.approved
-    assert set(d.reject_reasons) == {c.value for c in RejectCode} - {"VENUE_NOT_READY"}     # 14 codes in one go
+    # 15 codes in one go (all but VENUE_NOT_READY and the order-level NOT_RISK_REDUCING, covered below)
+    assert set(d.reject_reasons) == {c.value for c in RejectCode} - {"VENUE_NOT_READY", "NOT_RISK_REDUCING"}
     w.agg.on_message(H, {"channel": "l2", "data": {"s": {"coin": "BTC", "time": 1, "levels": [
         [{"px": "0", "sz": "1"}], [{"px": "2", "sz": "1"}]]}}})                          # HL BTC -> NOT_READY
     d2 = eng.evaluate(_intent(pair=PAIR_ARCUS_HL, buy=H, sell=A, ts=w.clock.now_ms()), w.agg.state(), pf)
     assert "VENUE_NOT_READY" in d2.reject_reasons and "KILL_SWITCH" in d2.reject_reasons
-    assert set(d.reject_reasons) | set(d2.reject_reasons) == {c.value for c in RejectCode}
+    d3 = eng.evaluate_risk_reducing("h-1", venue=A, symbol="BTC", exposure_before=D(1), delta=D(2),
+                                    aggregator_state=w.agg.state())              # Sprint 4B order-level gate
+    assert d3.reject_reasons == ("NOT_RISK_REDUCING",)
+    assert set(d.reject_reasons) | set(d2.reject_reasons) | set(d3.reject_reasons) == {c.value for c in RejectCode}
     assert {LAYER[RejectCode(c)] for c in d.reject_reasons} == {"global", "input", "venue", "pair"}
 
 

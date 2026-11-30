@@ -19,6 +19,10 @@ Protocol (hyperliquid-docs websocket/subscriptions.md item 23, verified per coin
   or a remove index outside the previous book, is handled the same way.
 * No sequence number exists on HL ``l2``; the book is proven current by each applied diff and by any frame on the
   connection (pong / ctx) while valid (Sprint 1.5 rule: a quiet book on a healthy connection is current).
+  Sprint 4B: STALE for HL is therefore a CONNECTION-freshness verdict (last pong / ``activeAssetCtx`` / any frame),
+  never a book-idle verdict. Before 4B the ``activeAssetCtx`` path returned without re-publishing the books, so a
+  quiet coin was only re-proven by the 5 s pong and flapped STALE (> 2 s) between pongs; fixed (ctx frames now
+  re-publish every ready book; tests/test_hl_stale_gating.py).
 * Keepalive: HL requires the application ping ``{"method": "ping"}`` (docs: < 60 s); 5 s cadence + 15 s watchdog
   (Sprint 2). Funding / oracle: ``activeAssetCtx`` ``ctx.funding`` and ``ctx.oraclePx`` — both VERIFIED LIVE (Sprint 4A:
   885 / 885 ctx frames carried a positive decimal-string ``oraclePx``; ctx keys = dayBaseVlm, dayNtlVlm, funding,
@@ -33,7 +37,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from trader_core.adapters.base import (BookIntegrityError, FeedResult, KeepAlivePolicy, LocalBook, VenueFeedAdapter,
-                                       level)
+                                       level, merge)
 from trader_core.dec import D_opt, loads
 from trader_core.models import VenueId
 
@@ -104,7 +108,10 @@ class HyperliquidAdapter(VenueFeedAdapter):
         if ch == "error":
             return FeedResult(events=(("server_error", None, str(msg)[:300]),), error=True)
         if ch == "activeAssetCtx" and isinstance(data, dict):
-            return self._ctx(data)
+            # Sprint 4B fix: a ctx frame is connection-level proof like a pong — it re-publishes EVERY ready book
+            # (``updated=proven``), so a quiet book (no diff for 20-50 s, Sprint 4A live) stays HEALTHY while ctx
+            # frames keep arriving ~1 Hz; staleness never derives from book idleness.
+            return merge((FeedResult(updated=proven), self._ctx(data)))
         if ch != "l2" or not isinstance(data, dict):
             return FeedResult(updated=proven)
         if isinstance(data.get("c"), str):

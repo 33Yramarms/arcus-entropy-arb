@@ -1,0 +1,2172 @@
+{
+"_note": "Trimmed live public REST bodies captured 2026-12-01 ~03:41-03:52 MYT (Arcus /v1/markets, HL metaAndAssetCtxs core+io, HL spotMeta tokens[0], Lighter /api/v1/orderBookDetails), universe symbols only. Raw values verbatim.",
+"arcus_markets": {
+"markets": [
+{
+"marketDisplayName": "BTC-USD",
+"fullAssetName": "Bitcoin",
+"marketId": 1,
+"status": "ONLINE",
+"baseAsset": "BTC",
+"quoteAsset": "USD",
+"tickSize": "0.1",
+"stepSize": "0.00000001",
+"tickTiers": [
+{
+"upToPrice": "500000",
+"tick": "0.1"
+},
+{
+"upToPrice": "1000000",
+"tick": "0.2"
+},
+{
+"upToPrice": "2000000",
+"tick": "0.5"
+},
+{
+"upToPrice": "5000000",
+"tick": "1"
+},
+{
+"upToPrice": "10000000",
+"tick": "2"
+},
+{
+"tick": "5"
+}
+],
+"minOrderNotional": "5",
+"minOrderSize": "0.0001",
+"maxOrderSize": "10000",
+"oraclePrice": "58034.6",
+"markPrice": "58037.3",
+"lastTradePrice": "57992.8",
+"fundingRate": "0.0000125",
+"nextFundingRate": "0.0000125",
+"nextFundingAt": 1796068800,
+"priceChange24h": "-0.0394",
+"volume24h": "583.94",
+"volume24hNotional": "35063095.53",
+"high24h": "60579.6",
+"low24h": "58008",
+"trades24h": 26804,
+"openInterest": "111.15139169",
+"openInterestCapNotional": null,
+"liquidationFeePpm": 2500,
+"initialMarginFraction": "0.025",
+"maintenanceMarginFraction": "0.016667",
+"offHoursInitialMarginFraction": "0.025",
+"regularTradingHours": null,
+"isOutsideRth": false,
+"currentSettlementPrice": null,
+"upperTradingBound": null,
+"lowerTradingBound": null,
+"nextUpperTradingBound": null,
+"nextLowerTradingBound": null,
+"isUpperInExpansionZone": null,
+"isLowerInExpansionZone": null,
+"upperZoneEnteredAt": null,
+"upperExpectedExpansionAt": null,
+"lowerZoneEnteredAt": null,
+"lowerExpectedExpansionAt": null,
+"markTier": "STANDARD",
+"type": "PERPETUAL",
+"category": "CRYPTO",
+"addedTimestamp": 1778786860,
+"assetResolution": "10000000000",
+"pythId": "1",
+"baseMakerFeePpm": 150,
+"baseTakerFeePpm": 450,
+"hasCustomFeeSchedule": false,
+"effectiveMakerFeePpm": 150,
+"effectiveTakerFeePpm": 450,
+"feeTiers": [
+{
+"level": 0,
+"makerFeePpm": 150,
+"takerFeePpm": 450
+},
+{
+"level": 1,
+"makerFeePpm": 120,
+"takerFeePpm": 380
+},
+{
+"level": 2,
+"makerFeePpm": 80,
+"takerFeePpm": 320
+},
+{
+"level": 3,
+"makerFeePpm": 40,
+"takerFeePpm": 270
+},
+{
+"level": 4,
+"makerFeePpm": 0,
+"takerFeePpm": 230
+},
+{
+"level": 5,
+"makerFeePpm": -20,
+"takerFeePpm": 200
+},
+{
+"level": 6,
+"makerFeePpm": -30,
+"takerFeePpm": 190
+}
+],
+"upcomingCorporateActions": []
+},
+{
+"marketDisplayName": "ETH-USD",
+"fullAssetName": "Ethereum",
+"marketId": 2,
+"status": "ONLINE",
+"baseAsset": "ETH",
+"quoteAsset": "USD",
+"tickSize": "0.01",
+"stepSize": "0.0000001",
+"tickTiers": [
+{
+"upToPrice": "10000",
+"tick": "0.01"
+},
+{
+"upToPrice": "20000",
+"tick": "0.02"
+},
+{
+"upToPrice": "50000",
+"tick": "0.05"
+},
+{
+"upToPrice": "100000",
+"tick": "0.1"
+},
+{
+"upToPrice": "200000",
+"tick": "0.2"
+},
+{
+"tick": "0.5"
+}
+],
+"minOrderNotional": "5",
+"minOrderSize": "0.001",
+"maxOrderSize": "100000",
+"oraclePrice": "1622.05",
+"markPrice": "1621.79",
+"lastTradePrice": "1621.26",
+"fundingRate": "0.0000125",
+"nextFundingRate": "0.0000125",
+"nextFundingAt": 1796068800,
+"priceChange24h": "-0.0272",
+"volume24h": "7646.37",
+"volume24hNotional": "12630657.2",
+"high24h": "1688.69",
+"low24h": "1617.93",
+"trades24h": 10410,
+"openInterest": "1444.5879656",
+"openInterestCapNotional": null,
+"liquidationFeePpm": 4000,
+"initialMarginFraction": "0.04",
+"maintenanceMarginFraction": "0.026667",
+"offHoursInitialMarginFraction": "0.04",
+"regularTradingHours": null,
+"isOutsideRth": false,
+"currentSettlementPrice": null,
+"upperTradingBound": null,
+"lowerTradingBound": null,
+"nextUpperTradingBound": null,
+"nextLowerTradingBound": null,
+"isUpperInExpansionZone": null,
+"isLowerInExpansionZone": null,
+"upperZoneEnteredAt": null,
+"upperExpectedExpansionAt": null,
+"lowerZoneEnteredAt": null,
+"lowerExpectedExpansionAt": null,
+"markTier": "STANDARD",
+"type": "PERPETUAL",
+"category": "CRYPTO",
+"addedTimestamp": 1778786860,
+"assetResolution": "10000000000",
+"pythId": "2",
+"baseMakerFeePpm": 150,
+"baseTakerFeePpm": 450,
+"hasCustomFeeSchedule": false,
+"effectiveMakerFeePpm": 150,
+"effectiveTakerFeePpm": 450,
+"feeTiers": [
+{
+"level": 0,
+"makerFeePpm": 150,
+"takerFeePpm": 450
+},
+{
+"level": 1,
+"makerFeePpm": 120,
+"takerFeePpm": 380
+},
+{
+"level": 2,
+"makerFeePpm": 80,
+"takerFeePpm": 320
+},
+{
+"level": 3,
+"makerFeePpm": 40,
+"takerFeePpm": 270
+},
+{
+"level": 4,
+"makerFeePpm": 0,
+"takerFeePpm": 230
+},
+{
+"level": 5,
+"makerFeePpm": -20,
+"takerFeePpm": 200
+},
+{
+"level": 6,
+"makerFeePpm": -30,
+"takerFeePpm": 190
+}
+],
+"upcomingCorporateActions": []
+},
+{
+"marketDisplayName": "SOL-USD",
+"fullAssetName": "Solana",
+"marketId": 3,
+"status": "ONLINE",
+"baseAsset": "SOL",
+"quoteAsset": "USD",
+"tickSize": "0.001",
+"stepSize": "0.000001",
+"tickTiers": [
+{
+"upToPrice": "500",
+"tick": "0.001"
+},
+{
+"upToPrice": "1000",
+"tick": "0.002"
+},
+{
+"upToPrice": "2000",
+"tick": "0.005"
+},
+{
+"upToPrice": "5000",
+"tick": "0.01"
+},
+{
+"upToPrice": "10000",
+"tick": "0.02"
+},
+{
+"tick": "0.05"
+}
+],
+"minOrderNotional": "5",
+"minOrderSize": "0.01",
+"maxOrderSize": "1000000",
+"oraclePrice": "70.215",
+"markPrice": "70.203",
+"lastTradePrice": "70.145",
+"fundingRate": "0.0000125",
+"nextFundingRate": "0.0000125",
+"nextFundingAt": 1796068800,
+"priceChange24h": "-0.0271",
+"volume24h": "73142.31",
+"volume24hNotional": "5214489.82",
+"high24h": "72.236",
+"low24h": "69.621",
+"trades24h": 2650,
+"openInterest": "10310.465577",
+"openInterestCapNotional": null,
+"liquidationFeePpm": 5000,
+"initialMarginFraction": "0.05",
+"maintenanceMarginFraction": "0.033334",
+"offHoursInitialMarginFraction": "0.05",
+"regularTradingHours": null,
+"isOutsideRth": false,
+"currentSettlementPrice": null,
+"upperTradingBound": null,
+"lowerTradingBound": null,
+"nextUpperTradingBound": null,
+"nextLowerTradingBound": null,
+"isUpperInExpansionZone": null,
+"isLowerInExpansionZone": null,
+"upperZoneEnteredAt": null,
+"upperExpectedExpansionAt": null,
+"lowerZoneEnteredAt": null,
+"lowerExpectedExpansionAt": null,
+"markTier": "STANDARD",
+"type": "PERPETUAL",
+"category": "CRYPTO",
+"addedTimestamp": 1778786860,
+"assetResolution": "10000000000",
+"pythId": "6",
+"baseMakerFeePpm": 150,
+"baseTakerFeePpm": 450,
+"hasCustomFeeSchedule": false,
+"effectiveMakerFeePpm": 150,
+"effectiveTakerFeePpm": 450,
+"feeTiers": [
+{
+"level": 0,
+"makerFeePpm": 150,
+"takerFeePpm": 450
+},
+{
+"level": 1,
+"makerFeePpm": 120,
+"takerFeePpm": 380
+},
+{
+"level": 2,
+"makerFeePpm": 80,
+"takerFeePpm": 320
+},
+{
+"level": 3,
+"makerFeePpm": 40,
+"takerFeePpm": 270
+},
+{
+"level": 4,
+"makerFeePpm": 0,
+"takerFeePpm": 230
+},
+{
+"level": 5,
+"makerFeePpm": -20,
+"takerFeePpm": 200
+},
+{
+"level": 6,
+"makerFeePpm": -30,
+"takerFeePpm": 190
+}
+],
+"upcomingCorporateActions": []
+},
+{
+"marketDisplayName": "INTC-USD",
+"fullAssetName": "Intel",
+"marketId": 10,
+"status": "ONLINE",
+"baseAsset": "INTC",
+"quoteAsset": "USD",
+"tickSize": "0.01",
+"stepSize": "0.0000001",
+"tickTiers": [
+{
+"upToPrice": "5000",
+"tick": "0.01"
+},
+{
+"upToPrice": "10000",
+"tick": "0.02"
+},
+{
+"upToPrice": "20000",
+"tick": "0.05"
+},
+{
+"upToPrice": "50000",
+"tick": "0.1"
+},
+{
+"upToPrice": "100000",
+"tick": "0.2"
+},
+{
+"tick": "0.5"
+}
+],
+"minOrderNotional": "5",
+"minOrderSize": "0.1",
+"maxOrderSize": "1000000",
+"oraclePrice": "58.96",
+"markPrice": "58.94",
+"lastTradePrice": "58.95",
+"fundingRate": "-0.000010865855612134",
+"nextFundingRate": "0.000005185185185185",
+"nextFundingAt": 1796068800,
+"priceChange24h": "0.0099",
+"volume24h": "12993.03",
+"volume24hNotional": "759534.89",
+"high24h": "59.53",
+"low24h": "57.33",
+"trades24h": 3015,
+"openInterest": "4797.582122",
+"openInterestCapNotional": "4000000",
+"liquidationFeePpm": 10000,
+"initialMarginFraction": "0.1",
+"maintenanceMarginFraction": "0.066667",
+"offHoursInitialMarginFraction": "0.15",
+"regularTradingHours": {
+"startSecondsOfDay": 14400,
+"endSecondsOfDay": 72000,
+"timezone": "America/New_York",
+"isOvernight": false
+},
+"isOutsideRth": false,
+"currentSettlementPrice": null,
+"upperTradingBound": null,
+"lowerTradingBound": null,
+"nextUpperTradingBound": null,
+"nextLowerTradingBound": null,
+"isUpperInExpansionZone": null,
+"isLowerInExpansionZone": null,
+"upperZoneEnteredAt": null,
+"upperExpectedExpansionAt": null,
+"lowerZoneEnteredAt": null,
+"lowerExpectedExpansionAt": null,
+"markTier": "FAST",
+"type": "PERPETUAL",
+"category": "EQUITIES",
+"addedTimestamp": 1778786860,
+"assetResolution": "10000000000",
+"pythId": "1201",
+"baseMakerFeePpm": 150,
+"baseTakerFeePpm": 450,
+"hasCustomFeeSchedule": true,
+"effectiveMakerFeePpm": 0,
+"effectiveTakerFeePpm": 225,
+"feeTiers": [
+{
+"level": 0,
+"makerFeePpm": 0,
+"takerFeePpm": 225
+},
+{
+"level": 1,
+"makerFeePpm": 0,
+"takerFeePpm": 190
+},
+{
+"level": 2,
+"makerFeePpm": 0,
+"takerFeePpm": 160
+},
+{
+"level": 3,
+"makerFeePpm": 0,
+"takerFeePpm": 135
+},
+{
+"level": 4,
+"makerFeePpm": 0,
+"takerFeePpm": 115
+},
+{
+"level": 5,
+"makerFeePpm": -20,
+"takerFeePpm": 100
+},
+{
+"level": 6,
+"makerFeePpm": -30,
+"takerFeePpm": 95
+}
+],
+"upcomingCorporateActions": []
+},
+{
+"marketDisplayName": "MU-USD",
+"fullAssetName": "Micron Technology",
+"marketId": 16,
+"status": "ONLINE",
+"baseAsset": "MU",
+"quoteAsset": "USD",
+"tickSize": "0.01",
+"stepSize": "0.0000001",
+"tickTiers": [
+{
+"upToPrice": "5000",
+"tick": "0.01"
+},
+{
+"upToPrice": "10000",
+"tick": "0.02"
+},
+{
+"upToPrice": "20000",
+"tick": "0.05"
+},
+{
+"upToPrice": "50000",
+"tick": "0.1"
+},
+{
+"upToPrice": "100000",
+"tick": "0.2"
+},
+{
+"tick": "0.5"
+}
+],
+"minOrderNotional": "5",
+"minOrderSize": "0.01",
+"maxOrderSize": "100000",
+"oraclePrice": "701.96",
+"markPrice": "701.87",
+"lastTradePrice": "702.07",
+"fundingRate": "0.000006527575709788",
+"nextFundingRate": "0.000005185185185185",
+"nextFundingAt": 1796068800,
+"priceChange24h": "0.0473",
+"volume24h": "4233.17",
+"volume24hNotional": "2871963.93",
+"high24h": "703.53",
+"low24h": "655.06",
+"trades24h": 8578,
+"openInterest": "581.5314312",
+"openInterestCapNotional": "16000000",
+"liquidationFeePpm": 10000,
+"initialMarginFraction": "0.1",
+"maintenanceMarginFraction": "0.066667",
+"offHoursInitialMarginFraction": "0.15",
+"regularTradingHours": {
+"startSecondsOfDay": 14400,
+"endSecondsOfDay": 72000,
+"timezone": "America/New_York",
+"isOvernight": false
+},
+"isOutsideRth": false,
+"currentSettlementPrice": null,
+"upperTradingBound": null,
+"lowerTradingBound": null,
+"nextUpperTradingBound": null,
+"nextLowerTradingBound": null,
+"isUpperInExpansionZone": null,
+"isLowerInExpansionZone": null,
+"upperZoneEnteredAt": null,
+"upperExpectedExpansionAt": null,
+"lowerZoneEnteredAt": null,
+"lowerExpectedExpansionAt": null,
+"markTier": "FAST",
+"type": "PERPETUAL",
+"category": "EQUITIES",
+"addedTimestamp": 1778786860,
+"assetResolution": "10000000000",
+"pythId": "1298",
+"baseMakerFeePpm": 150,
+"baseTakerFeePpm": 450,
+"hasCustomFeeSchedule": true,
+"effectiveMakerFeePpm": 0,
+"effectiveTakerFeePpm": 225,
+"feeTiers": [
+{
+"level": 0,
+"makerFeePpm": 0,
+"takerFeePpm": 225
+},
+{
+"level": 1,
+"makerFeePpm": 0,
+"takerFeePpm": 190
+},
+{
+"level": 2,
+"makerFeePpm": 0,
+"takerFeePpm": 160
+},
+{
+"level": 3,
+"makerFeePpm": 0,
+"takerFeePpm": 135
+},
+{
+"level": 4,
+"makerFeePpm": 0,
+"takerFeePpm": 115
+},
+{
+"level": 5,
+"makerFeePpm": -20,
+"takerFeePpm": 100
+},
+{
+"level": 6,
+"makerFeePpm": -30,
+"takerFeePpm": 95
+}
+],
+"upcomingCorporateActions": []
+},
+{
+"marketDisplayName": "CRCL-USD",
+"fullAssetName": "Circle Internet Group",
+"marketId": 19,
+"status": "ONLINE",
+"baseAsset": "CRCL",
+"quoteAsset": "USD",
+"tickSize": "0.01",
+"stepSize": "0.0000001",
+"tickTiers": [
+{
+"upToPrice": "5000",
+"tick": "0.01"
+},
+{
+"upToPrice": "10000",
+"tick": "0.02"
+},
+{
+"upToPrice": "20000",
+"tick": "0.05"
+},
+{
+"upToPrice": "50000",
+"tick": "0.1"
+},
+{
+"upToPrice": "100000",
+"tick": "0.2"
+},
+{
+"tick": "0.5"
+}
+],
+"minOrderNotional": "5",
+"minOrderSize": "0.01",
+"maxOrderSize": "100000",
+"oraclePrice": "48.37",
+"markPrice": "48.34",
+"lastTradePrice": "48.3",
+"fundingRate": "0.000005185185185185",
+"nextFundingRate": "-0.00000511563062545557",
+"nextFundingAt": 1796068800,
+"priceChange24h": "-0.0420",
+"volume24h": "28493.42",
+"volume24hNotional": "1404037.88",
+"high24h": "50.62",
+"low24h": "47.23",
+"trades24h": 6182,
+"openInterest": "5564.6584027",
+"openInterestCapNotional": "4000000",
+"liquidationFeePpm": 10000,
+"initialMarginFraction": "0.1",
+"maintenanceMarginFraction": "0.066667",
+"offHoursInitialMarginFraction": "0.15",
+"regularTradingHours": {
+"startSecondsOfDay": 14400,
+"endSecondsOfDay": 72000,
+"timezone": "America/New_York",
+"isOvernight": false
+},
+"isOutsideRth": false,
+"currentSettlementPrice": null,
+"upperTradingBound": null,
+"lowerTradingBound": null,
+"nextUpperTradingBound": null,
+"nextLowerTradingBound": null,
+"isUpperInExpansionZone": null,
+"isLowerInExpansionZone": null,
+"upperZoneEnteredAt": null,
+"upperExpectedExpansionAt": null,
+"lowerZoneEnteredAt": null,
+"lowerExpectedExpansionAt": null,
+"markTier": "FAST",
+"type": "PERPETUAL",
+"category": "EQUITIES",
+"addedTimestamp": 1778786860,
+"assetResolution": "10000000000",
+"pythId": "1683",
+"baseMakerFeePpm": 150,
+"baseTakerFeePpm": 450,
+"hasCustomFeeSchedule": true,
+"effectiveMakerFeePpm": 0,
+"effectiveTakerFeePpm": 225,
+"feeTiers": [
+{
+"level": 0,
+"makerFeePpm": 0,
+"takerFeePpm": 225
+},
+{
+"level": 1,
+"makerFeePpm": 0,
+"takerFeePpm": 190
+},
+{
+"level": 2,
+"makerFeePpm": 0,
+"takerFeePpm": 160
+},
+{
+"level": 3,
+"makerFeePpm": 0,
+"takerFeePpm": 135
+},
+{
+"level": 4,
+"makerFeePpm": 0,
+"takerFeePpm": 115
+},
+{
+"level": 5,
+"makerFeePpm": -20,
+"takerFeePpm": 100
+},
+{
+"level": 6,
+"makerFeePpm": -30,
+"takerFeePpm": 95
+}
+],
+"upcomingCorporateActions": []
+},
+{
+"marketDisplayName": "NVDA-USD",
+"fullAssetName": "NVIDIA",
+"marketId": 28,
+"status": "ONLINE",
+"baseAsset": "NVDA",
+"quoteAsset": "USD",
+"tickSize": "0.01",
+"stepSize": "0.0000001",
+"tickTiers": [
+{
+"upToPrice": "5000",
+"tick": "0.01"
+},
+{
+"upToPrice": "10000",
+"tick": "0.02"
+},
+{
+"upToPrice": "20000",
+"tick": "0.05"
+},
+{
+"upToPrice": "50000",
+"tick": "0.1"
+},
+{
+"upToPrice": "100000",
+"tick": "0.2"
+},
+{
+"tick": "0.5"
+}
+],
+"minOrderNotional": "5",
+"minOrderSize": "0.01",
+"maxOrderSize": "100000",
+"oraclePrice": "151.18",
+"markPrice": "151.12",
+"lastTradePrice": "151.1",
+"fundingRate": "-0.000073768899353352",
+"nextFundingRate": "-0.00002932678411576202",
+"nextFundingAt": 1796068800,
+"priceChange24h": "-0.0072",
+"volume24h": "57482.5",
+"volume24hNotional": "8606686.83",
+"high24h": "152.48",
+"low24h": "146.13",
+"trades24h": 28502,
+"openInterest": "22379.1861723",
+"openInterestCapNotional": "16000000",
+"liquidationFeePpm": 5000,
+"initialMarginFraction": "0.05",
+"maintenanceMarginFraction": "0.033334",
+"offHoursInitialMarginFraction": "0.075",
+"regularTradingHours": {
+"startSecondsOfDay": 14400,
+"endSecondsOfDay": 72000,
+"timezone": "America/New_York",
+"isOvernight": false
+},
+"isOutsideRth": false,
+"currentSettlementPrice": null,
+"upperTradingBound": null,
+"lowerTradingBound": null,
+"nextUpperTradingBound": null,
+"nextLowerTradingBound": null,
+"isUpperInExpansionZone": null,
+"isLowerInExpansionZone": null,
+"upperZoneEnteredAt": null,
+"upperExpectedExpansionAt": null,
+"lowerZoneEnteredAt": null,
+"lowerExpectedExpansionAt": null,
+"markTier": "FAST",
+"type": "PERPETUAL",
+"category": "EQUITIES",
+"addedTimestamp": 1747310340,
+"assetResolution": "10000000000",
+"pythId": "1314",
+"baseMakerFeePpm": 150,
+"baseTakerFeePpm": 450,
+"hasCustomFeeSchedule": true,
+"effectiveMakerFeePpm": 0,
+"effectiveTakerFeePpm": 225,
+"feeTiers": [
+{
+"level": 0,
+"makerFeePpm": 0,
+"takerFeePpm": 225
+},
+{
+"level": 1,
+"makerFeePpm": 0,
+"takerFeePpm": 190
+},
+{
+"level": 2,
+"makerFeePpm": 0,
+"takerFeePpm": 160
+},
+{
+"level": 3,
+"makerFeePpm": 0,
+"takerFeePpm": 135
+},
+{
+"level": 4,
+"makerFeePpm": 0,
+"takerFeePpm": 115
+},
+{
+"level": 5,
+"makerFeePpm": -20,
+"takerFeePpm": 100
+},
+{
+"level": 6,
+"makerFeePpm": -30,
+"takerFeePpm": 95
+}
+],
+"upcomingCorporateActions": []
+},
+{
+"marketDisplayName": "SNDK-USD",
+"fullAssetName": "SanDisk",
+"marketId": 33,
+"status": "ONLINE",
+"baseAsset": "SNDK",
+"quoteAsset": "USD",
+"tickSize": "0.01",
+"stepSize": "0.0000001",
+"tickTiers": [
+{
+"upToPrice": "5000",
+"tick": "0.01"
+},
+{
+"upToPrice": "10000",
+"tick": "0.02"
+},
+{
+"upToPrice": "20000",
+"tick": "0.05"
+},
+{
+"upToPrice": "50000",
+"tick": "0.1"
+},
+{
+"upToPrice": "100000",
+"tick": "0.2"
+},
+{
+"tick": "0.5"
+}
+],
+"minOrderNotional": "5",
+"minOrderSize": "0.01",
+"maxOrderSize": "100000",
+"oraclePrice": "90.5",
+"markPrice": "90.46",
+"lastTradePrice": "90.45",
+"fundingRate": "-0.000028632863620169",
+"nextFundingRate": "-0.00002784147240792196",
+"nextFundingAt": 1796068800,
+"priceChange24h": "0.0037",
+"volume24h": "64259.42",
+"volume24hNotional": "5801646.02",
+"high24h": "94.42",
+"low24h": "87.09",
+"trades24h": 22011,
+"openInterest": "7941.1289185",
+"openInterestCapNotional": "16000000",
+"liquidationFeePpm": 10000,
+"initialMarginFraction": "0.1",
+"maintenanceMarginFraction": "0.066667",
+"offHoursInitialMarginFraction": "0.15",
+"regularTradingHours": {
+"startSecondsOfDay": 14400,
+"endSecondsOfDay": 72000,
+"timezone": "America/New_York",
+"isOvernight": false
+},
+"isOutsideRth": false,
+"currentSettlementPrice": null,
+"upperTradingBound": null,
+"lowerTradingBound": null,
+"nextUpperTradingBound": null,
+"nextLowerTradingBound": null,
+"isUpperInExpansionZone": null,
+"isLowerInExpansionZone": null,
+"upperZoneEnteredAt": null,
+"upperExpectedExpansionAt": null,
+"lowerZoneEnteredAt": null,
+"lowerExpectedExpansionAt": null,
+"markTier": "FAST",
+"type": "PERPETUAL",
+"category": "EQUITIES",
+"addedTimestamp": 1778786860,
+"assetResolution": "10000000000",
+"pythId": "2858",
+"baseMakerFeePpm": 150,
+"baseTakerFeePpm": 450,
+"hasCustomFeeSchedule": true,
+"effectiveMakerFeePpm": 0,
+"effectiveTakerFeePpm": 225,
+"feeTiers": [
+{
+"level": 0,
+"makerFeePpm": 0,
+"takerFeePpm": 225
+},
+{
+"level": 1,
+"makerFeePpm": 0,
+"takerFeePpm": 190
+},
+{
+"level": 2,
+"makerFeePpm": 0,
+"takerFeePpm": 160
+},
+{
+"level": 3,
+"makerFeePpm": 0,
+"takerFeePpm": 135
+},
+{
+"level": 4,
+"makerFeePpm": 0,
+"takerFeePpm": 115
+},
+{
+"level": 5,
+"makerFeePpm": -20,
+"takerFeePpm": 100
+},
+{
+"level": 6,
+"makerFeePpm": -30,
+"takerFeePpm": 95
+}
+],
+"upcomingCorporateActions": []
+},
+{
+"marketDisplayName": "DRAM-USD",
+"fullAssetName": "Roundhill Memory ETF",
+"marketId": 34,
+"status": "ONLINE",
+"baseAsset": "DRAM",
+"quoteAsset": "USD",
+"tickSize": "0.01",
+"stepSize": "0.0000001",
+"tickTiers": [
+{
+"upToPrice": "5000",
+"tick": "0.01"
+},
+{
+"upToPrice": "10000",
+"tick": "0.02"
+},
+{
+"upToPrice": "20000",
+"tick": "0.05"
+},
+{
+"upToPrice": "50000",
+"tick": "0.1"
+},
+{
+"upToPrice": "100000",
+"tick": "0.2"
+},
+{
+"tick": "0.5"
+}
+],
+"minOrderNotional": "5",
+"minOrderSize": "0.01",
+"maxOrderSize": "100000",
+"oraclePrice": "41.23",
+"markPrice": "41.22",
+"lastTradePrice": "41.22",
+"fundingRate": "0.000005527931485234",
+"nextFundingRate": "0.00000553573497512786",
+"nextFundingAt": 1796068800,
+"priceChange24h": "0.0553",
+"volume24h": "28397.57",
+"volume24hNotional": "1130534.99",
+"high24h": "41.35",
+"low24h": "38.32",
+"trades24h": 5521,
+"openInterest": "8691.6271153",
+"openInterestCapNotional": "2000000",
+"liquidationFeePpm": 10000,
+"initialMarginFraction": "0.1",
+"maintenanceMarginFraction": "0.066667",
+"offHoursInitialMarginFraction": "0.15",
+"regularTradingHours": {
+"startSecondsOfDay": 14400,
+"endSecondsOfDay": 72000,
+"timezone": "America/New_York",
+"isOvernight": false
+},
+"isOutsideRth": false,
+"currentSettlementPrice": null,
+"upperTradingBound": null,
+"lowerTradingBound": null,
+"nextUpperTradingBound": null,
+"nextLowerTradingBound": null,
+"isUpperInExpansionZone": null,
+"isLowerInExpansionZone": null,
+"upperZoneEnteredAt": null,
+"upperExpectedExpansionAt": null,
+"lowerZoneEnteredAt": null,
+"lowerExpectedExpansionAt": null,
+"markTier": "STANDARD",
+"type": "PERPETUAL",
+"category": "EQUITIES",
+"addedTimestamp": 1778786860,
+"assetResolution": "10000000000",
+"pythId": "3240",
+"baseMakerFeePpm": 150,
+"baseTakerFeePpm": 450,
+"hasCustomFeeSchedule": true,
+"effectiveMakerFeePpm": 0,
+"effectiveTakerFeePpm": 225,
+"feeTiers": [
+{
+"level": 0,
+"makerFeePpm": 0,
+"takerFeePpm": 225
+},
+{
+"level": 1,
+"makerFeePpm": 0,
+"takerFeePpm": 190
+},
+{
+"level": 2,
+"makerFeePpm": 0,
+"takerFeePpm": 160
+},
+{
+"level": 3,
+"makerFeePpm": 0,
+"takerFeePpm": 135
+},
+{
+"level": 4,
+"makerFeePpm": 0,
+"takerFeePpm": 115
+},
+{
+"level": 5,
+"makerFeePpm": -20,
+"takerFeePpm": 100
+},
+{
+"level": 6,
+"makerFeePpm": -30,
+"takerFeePpm": 95
+}
+],
+"upcomingCorporateActions": []
+},
+{
+"marketDisplayName": "NBIS-USD",
+"fullAssetName": "Nebius Group",
+"marketId": 46,
+"status": "ONLINE",
+"baseAsset": "NBIS",
+"quoteAsset": "USD",
+"tickSize": "0.01",
+"stepSize": "0.0000001",
+"tickTiers": [
+{
+"upToPrice": "1000",
+"tick": "0.01"
+},
+{
+"upToPrice": "2000",
+"tick": "0.02"
+},
+{
+"upToPrice": "5000",
+"tick": "0.05"
+},
+{
+"upToPrice": "10000",
+"tick": "0.1"
+},
+{
+"upToPrice": "20000",
+"tick": "0.2"
+},
+{
+"tick": "0.5"
+}
+],
+"minOrderNotional": "5",
+"minOrderSize": "0.01",
+"maxOrderSize": "100000",
+"oraclePrice": "95.7",
+"markPrice": "95.7",
+"lastTradePrice": "95.76",
+"fundingRate": "0.00002601640368601",
+"nextFundingRate": "0.00002376059400147182",
+"nextFundingAt": 1796068800,
+"priceChange24h": "0.0384",
+"volume24h": "17034.16",
+"volume24hNotional": "1604662.77",
+"high24h": "99.24",
+"low24h": "87.95",
+"trades24h": 8449,
+"openInterest": "3309.3653308",
+"openInterestCapNotional": "2000000",
+"liquidationFeePpm": 10000,
+"initialMarginFraction": "0.2",
+"maintenanceMarginFraction": "0.133334",
+"offHoursInitialMarginFraction": "0.3",
+"regularTradingHours": {
+"startSecondsOfDay": 14400,
+"endSecondsOfDay": 72000,
+"timezone": "America/New_York",
+"isOvernight": false
+},
+"isOutsideRth": false,
+"currentSettlementPrice": null,
+"upperTradingBound": null,
+"lowerTradingBound": null,
+"nextUpperTradingBound": null,
+"nextLowerTradingBound": null,
+"isUpperInExpansionZone": null,
+"isLowerInExpansionZone": null,
+"upperZoneEnteredAt": null,
+"upperExpectedExpansionAt": null,
+"lowerZoneEnteredAt": null,
+"lowerExpectedExpansionAt": null,
+"markTier": "STANDARD",
+"type": "PERPETUAL",
+"category": "EQUITIES",
+"addedTimestamp": 1785947439,
+"assetResolution": "10000000000",
+"pythId": "2826",
+"baseMakerFeePpm": 150,
+"baseTakerFeePpm": 450,
+"hasCustomFeeSchedule": true,
+"effectiveMakerFeePpm": 0,
+"effectiveTakerFeePpm": 225,
+"feeTiers": [
+{
+"level": 0,
+"makerFeePpm": 0,
+"takerFeePpm": 225
+},
+{
+"level": 1,
+"makerFeePpm": 0,
+"takerFeePpm": 190
+},
+{
+"level": 2,
+"makerFeePpm": 0,
+"takerFeePpm": 160
+},
+{
+"level": 3,
+"makerFeePpm": 0,
+"takerFeePpm": 135
+},
+{
+"level": 4,
+"makerFeePpm": 0,
+"takerFeePpm": 115
+},
+{
+"level": 5,
+"makerFeePpm": -20,
+"takerFeePpm": 100
+},
+{
+"level": 6,
+"makerFeePpm": -30,
+"takerFeePpm": 95
+}
+],
+"upcomingCorporateActions": []
+}
+]
+},
+"hl_meta": {
+"": [
+{
+"universe": [
+{
+"szDecimals": 5,
+"name": "BTC",
+"maxLeverage": 40,
+"marginTableId": 56
+},
+{
+"szDecimals": 4,
+"name": "ETH",
+"maxLeverage": 25,
+"marginTableId": 55
+},
+{
+"szDecimals": 2,
+"name": "SOL",
+"maxLeverage": 20,
+"marginTableId": 54
+}
+],
+"collateralToken": 0
+},
+[
+{
+"funding": "-0.0000014296",
+"openInterest": "37348.0651400001",
+"prevDayPx": "60420.0",
+"dayNtlVlm": "4327310715.078836441",
+"premium": "-0.0004699094",
+"oraclePx": "58096.3",
+"markPx": "58067.1",
+"midPx": "58068.5",
+"impactPxs": [
+"58068.0",
+"58069.0"
+],
+"dayBaseVlm": "72838.1758799999"
+},
+{
+"funding": "0.0000125",
+"openInterest": "653561.8395999997",
+"prevDayPx": "1666.4",
+"dayNtlVlm": "730810807.1438596249",
+"premium": "-0.0001231838",
+"oraclePx": "1623.59",
+"markPx": "1623.0",
+"midPx": "1623.05",
+"impactPxs": [
+"1623.0",
+"1623.39"
+],
+"dayBaseVlm": "442623.0412"
+},
+{
+"funding": "0.0000125",
+"openInterest": "4018279.54",
+"prevDayPx": "72.15",
+"dayNtlVlm": "130678240.2763600647",
+"premium": "-0.0002077257",
+"oraclePx": "70.285",
+"markPx": "70.2604",
+"midPx": "70.2655",
+"impactPxs": [
+"70.265",
+"70.2704"
+],
+"dayBaseVlm": "1836132.8400000003"
+}
+]
+],
+"io": [
+{
+"universe": [
+{
+"szDecimals": 4,
+"name": "io:SNDK",
+"maxLeverage": 15,
+"marginTableId": 15,
+"growthMode": "enabled",
+"lastFeeScaleChangeTime": "2026-08-19T14:12:26.461176669",
+"deployerFeeScale": "1.0"
+},
+{
+"szDecimals": 2,
+"name": "io:NBIS",
+"maxLeverage": 15,
+"marginTableId": 15,
+"growthMode": "enabled",
+"lastFeeScaleChangeTime": "2026-08-28T13:48:16.121937096",
+"deployerFeeScale": "1.0"
+},
+{
+"szDecimals": 2,
+"name": "io:DRAM",
+"maxLeverage": 25,
+"marginTableId": 25,
+"growthMode": "enabled",
+"lastFeeScaleChangeTime": "2026-09-17T14:13:29.021347128",
+"deployerFeeScale": "1.0"
+},
+{
+"szDecimals": 3,
+"name": "io:NVDA",
+"maxLeverage": 25,
+"marginTableId": 25,
+"growthMode": "enabled",
+"lastFeeScaleChangeTime": "2026-10-27T14:54:43.587693751",
+"deployerFeeScale": "1.0"
+},
+{
+"szDecimals": 3,
+"name": "io:CRCL",
+"maxLeverage": 15,
+"marginTableId": 15,
+"onlyIsolated": true,
+"marginMode": "noCross",
+"growthMode": "enabled",
+"lastFeeScaleChangeTime": "2026-11-03T16:02:27.455791473",
+"deployerFeeScale": "1.0"
+},
+{
+"szDecimals": 3,
+"name": "io:MU",
+"maxLeverage": 15,
+"marginTableId": 15,
+"onlyIsolated": true,
+"marginMode": "noCross",
+"growthMode": "enabled",
+"lastFeeScaleChangeTime": "2026-11-20T15:20:36.602710481",
+"deployerFeeScale": "1.0"
+},
+{
+"szDecimals": 2,
+"name": "io:INTC",
+"maxLeverage": 15,
+"marginTableId": 15,
+"onlyIsolated": true,
+"marginMode": "noCross",
+"growthMode": "enabled",
+"lastFeeScaleChangeTime": "2026-11-17T14:31:52.873185778",
+"deployerFeeScale": "1.0"
+}
+],
+"collateralToken": 0
+},
+[
+{
+"funding": "0.0000527243",
+"openInterest": "60199.265",
+"prevDayPx": "90.12",
+"dayNtlVlm": "7906992.3622539975",
+"premium": "0.0013262599",
+"oraclePx": "90.48",
+"markPx": "90.48",
+"midPx": "90.6",
+"impactPxs": [
+"90.59",
+"90.61"
+],
+"dayBaseVlm": "87823.7586"
+},
+{
+"funding": "0.0000110088",
+"openInterest": "59639.96",
+"prevDayPx": "92.286",
+"dayNtlVlm": "2546250.1225000001",
+"premium": "0.0005842208",
+"oraclePx": "95.683",
+"markPx": "95.718",
+"midPx": "95.744",
+"impactPxs": [
+"95.7058",
+"95.772"
+],
+"dayBaseVlm": "27282.23"
+},
+{
+"funding": "0.0000431049",
+"openInterest": "26998.48",
+"prevDayPx": "39.159",
+"dayNtlVlm": "2527094.9390999996",
+"premium": "0.0011232956",
+"oraclePx": "41.218",
+"markPx": "41.256",
+"midPx": "41.2675",
+"impactPxs": [
+"41.2481",
+"41.2805"
+],
+"dayBaseVlm": "63373.13"
+},
+{
+"funding": "0.0000175833",
+"openInterest": "56787.31",
+"prevDayPx": "152.39",
+"dayNtlVlm": "17613893.7421900071",
+"premium": "0.0009594389",
+"oraclePx": "151.13",
+"markPx": "151.19",
+"midPx": "151.275",
+"impactPxs": [
+"151.26",
+"151.29"
+],
+"dayBaseVlm": "117492.314"
+},
+{
+"funding": "0.00001994",
+"openInterest": "3732.938",
+"prevDayPx": "50.48",
+"dayNtlVlm": "219109.218443",
+"premium": "0.0007442322",
+"oraclePx": "48.372",
+"markPx": "48.398",
+"midPx": "48.409",
+"impactPxs": [
+"48.39",
+"48.426"
+],
+"dayBaseVlm": "4471.627"
+},
+{
+"funding": "0.0000013457",
+"openInterest": "681.092",
+"prevDayPx": "670.37",
+"dayNtlVlm": "365040.89657",
+"premium": "-0.0002621568",
+"oraclePx": "701.87",
+"markPx": "701.5",
+"midPx": "701.685",
+"impactPxs": [
+"701.267",
+"702.105"
+],
+"dayBaseVlm": "534.154"
+},
+{
+"funding": "0.0000256159",
+"openInterest": "2516.1",
+"prevDayPx": "58.32",
+"dayNtlVlm": "49449.14798",
+"premium": "0.0006945505",
+"oraclePx": "58.959",
+"markPx": "58.999",
+"midPx": "59.0",
+"impactPxs": [
+"58.9608",
+"59.0391"
+],
+"dayBaseVlm": "845.85"
+}
+]
+]
+},
+"hl_spot_meta": {
+"tokens": [
+{
+"name": "USDC",
+"szDecimals": 8,
+"weiDecimals": 8,
+"index": 0,
+"tokenId": "0x6d1e7cde53ba9467b783cb7c530ce054",
+"isCanonical": true,
+"evmContract": {
+"address": "0x6b9e773128f453f5c2c60935ee2de2cbc5390a24",
+"evm_extra_wei_decimals": -2
+},
+"fullName": null,
+"deployerTradingFeeShare": "0.0"
+}
+]
+},
+"lighter_order_book_details": {
+"code": 200,
+"order_book_details": [
+{
+"symbol": "SNDK",
+"market_id": 11649,
+"market_type": "perp",
+"base_asset_id": 0,
+"quote_asset_id": 0,
+"status": "active",
+"taker_fee": "0.0000",
+"is_taker_fee_enabled": true,
+"maker_fee": "0.0000",
+"is_maker_fee_enabled": true,
+"liquidation_fee": "1.0000",
+"min_base_amount": "0.0280",
+"min_quote_amount": "10.000000",
+"order_quote_limit": "50000000.000000",
+"supported_size_decimals": 4,
+"supported_price_decimals": 2,
+"supported_quote_decimals": 6,
+"created_at": "1795187716581",
+"multiplier": "1.000000000000000000",
+"start_timestamp": 0,
+"end_timestamp": 0,
+"outcome": 0,
+"operator_account_index": 1,
+"fee_collector_account_index": 0,
+"settlement_cap": 0,
+"settlement_type": 0,
+"settlement_price": 0,
+"default_price": 0,
+"is_frozen": false,
+"market_deployer": "lighter",
+"size_decimals": 4,
+"price_decimals": 2,
+"quote_multiplier": 1,
+"default_initial_margin_fraction": 666,
+"min_initial_margin_fraction": 500,
+"maintenance_margin_fraction": 300,
+"closeout_margin_fraction": 200,
+"mark_price": "90.41",
+"index_price": "90.36",
+"last_trade_price": 90.38,
+"daily_trades_count": 27540,
+"daily_base_token_volume": 56255.4473,
+"daily_quote_token_volume": 5072497.275362,
+"daily_price_low": 87.2,
+"daily_price_high": 94.47,
+"daily_price_change": 0.09967881271458633,
+"open_interest": 6235.5521,
+"open_interest_limit": "1106072.3371",
+"open_interest_usd": "1127512.530722",
+"market_config": {
+"market_margin_mode": 0,
+"insurance_fund_account_index": 281474976710654,
+"liquidation_mode": 0,
+"force_reduce_only": false,
+"trading_hours": "",
+"funding_fee_discounts_enabled": false,
+"hidden": false,
+"rfq_enabled": true
+},
+"strategy_index": 5,
+"market_flags": 0,
+"funding_premium_multiplier": 50,
+"funding_clamp_small": "0.0500",
+"funding_clamp_big": "4.0000",
+"base_interest_rate": "0.0032"
+},
+{
+"symbol": "SOL",
+"market_id": 2,
+"market_type": "perp",
+"base_asset_id": 0,
+"quote_asset_id": 0,
+"status": "active",
+"taker_fee": "0.0000",
+"is_taker_fee_enabled": true,
+"maker_fee": "0.0000",
+"is_maker_fee_enabled": true,
+"liquidation_fee": "1.0000",
+"min_base_amount": "0.055",
+"min_quote_amount": "10.000000",
+"order_quote_limit": "281474976.710655",
+"supported_size_decimals": 3,
+"supported_price_decimals": 3,
+"supported_quote_decimals": 6,
+"created_at": "1737098461127",
+"multiplier": "1.000000000000000000",
+"start_timestamp": 0,
+"end_timestamp": 0,
+"outcome": 0,
+"operator_account_index": 1,
+"fee_collector_account_index": 0,
+"settlement_cap": 0,
+"settlement_type": 0,
+"settlement_price": 0,
+"default_price": 0,
+"is_frozen": false,
+"market_deployer": "lighter",
+"size_decimals": 3,
+"price_decimals": 3,
+"quote_multiplier": 1,
+"default_initial_margin_fraction": 666,
+"min_initial_margin_fraction": 400,
+"maintenance_margin_fraction": 240,
+"closeout_margin_fraction": 160,
+"mark_price": "70.247",
+"index_price": "70.260",
+"last_trade_price": 70.252,
+"daily_trades_count": 97864,
+"daily_base_token_volume": 724201.168,
+"daily_quote_token_volume": 51463177.185858004,
+"daily_price_low": 69.706,
+"daily_price_high": 72.365,
+"daily_price_change": -2.2888768372895028,
+"open_interest": 108041.81,
+"open_interest_limit": "1025774681.309",
+"open_interest_usd": "15179226.054140",
+"market_config": {
+"market_margin_mode": 0,
+"insurance_fund_account_index": 281474976710655,
+"liquidation_mode": 0,
+"force_reduce_only": false,
+"trading_hours": "",
+"funding_fee_discounts_enabled": false,
+"hidden": false,
+"rfq_enabled": true
+},
+"strategy_index": 2,
+"market_flags": 0,
+"funding_premium_multiplier": 100,
+"funding_clamp_small": "0.0500",
+"funding_clamp_big": "4.0000",
+"base_interest_rate": "0.0100"
+},
+{
+"symbol": "NVDA",
+"market_id": 110,
+"market_type": "perp",
+"base_asset_id": 0,
+"quote_asset_id": 0,
+"status": "active",
+"taker_fee": "0.0000",
+"is_taker_fee_enabled": true,
+"maker_fee": "0.0000",
+"is_maker_fee_enabled": true,
+"liquidation_fee": "1.0000",
+"min_base_amount": "0.025",
+"min_quote_amount": "10.000000",
+"order_quote_limit": "50000000.000000",
+"supported_size_decimals": 3,
+"supported_price_decimals": 3,
+"supported_quote_decimals": 6,
+"created_at": "1764167969615",
+"multiplier": "1.000000000000000000",
+"start_timestamp": 0,
+"end_timestamp": 0,
+"outcome": 0,
+"operator_account_index": 1,
+"fee_collector_account_index": 0,
+"settlement_cap": 0,
+"settlement_type": 0,
+"settlement_price": 0,
+"default_price": 0,
+"is_frozen": false,
+"market_deployer": "lighter",
+"size_decimals": 3,
+"price_decimals": 3,
+"quote_multiplier": 1,
+"default_initial_margin_fraction": 666,
+"min_initial_margin_fraction": 500,
+"maintenance_margin_fraction": 300,
+"closeout_margin_fraction": 200,
+"mark_price": "151.262",
+"index_price": "151.139",
+"last_trade_price": 151.28,
+"daily_trades_count": 78389,
+"daily_base_token_volume": 319074.374,
+"daily_quote_token_volume": 47679962.308533,
+"daily_price_low": 146.347,
+"daily_price_high": 152.654,
+"daily_price_change": -0.4337780820294758,
+"open_interest": 54629.725,
+"open_interest_limit": "661104.573",
+"open_interest_usd": "16526802.925900",
+"market_config": {
+"market_margin_mode": 0,
+"insurance_fund_account_index": 281474976710654,
+"liquidation_mode": 0,
+"force_reduce_only": false,
+"trading_hours": "",
+"funding_fee_discounts_enabled": false,
+"hidden": false,
+"rfq_enabled": true
+},
+"strategy_index": 5,
+"market_flags": 0,
+"funding_premium_multiplier": 50,
+"funding_clamp_small": "0.0500",
+"funding_clamp_big": "4.0000",
+"base_interest_rate": "0.0032"
+},
+{
+"symbol": "NBIS",
+"market_id": 189,
+"market_type": "perp",
+"base_asset_id": 0,
+"quote_asset_id": 0,
+"status": "active",
+"taker_fee": "0.0000",
+"is_taker_fee_enabled": true,
+"maker_fee": "0.0000",
+"is_maker_fee_enabled": true,
+"liquidation_fee": "1.0000",
+"min_base_amount": "0.0250",
+"min_quote_amount": "10.000000",
+"order_quote_limit": "50000000.000000",
+"supported_size_decimals": 4,
+"supported_price_decimals": 2,
+"supported_quote_decimals": 6,
+"created_at": "1780590039878",
+"multiplier": "1.000000000000000000",
+"start_timestamp": 0,
+"end_timestamp": 0,
+"outcome": 0,
+"operator_account_index": 1,
+"fee_collector_account_index": 0,
+"settlement_cap": 0,
+"settlement_type": 0,
+"settlement_price": 0,
+"default_price": 0,
+"is_frozen": false,
+"market_deployer": "lighter",
+"size_decimals": 4,
+"price_decimals": 2,
+"quote_multiplier": 1,
+"default_initial_margin_fraction": 1000,
+"min_initial_margin_fraction": 1000,
+"maintenance_margin_fraction": 600,
+"closeout_margin_fraction": 400,
+"mark_price": "95.74",
+"index_price": "95.65",
+"last_trade_price": 95.77,
+"daily_trades_count": 15414,
+"daily_base_token_volume": 119631.2055,
+"daily_quote_token_volume": 11311288.202342,
+"daily_price_low": 88.04,
+"daily_price_high": 99.48,
+"daily_price_change": 3.9171006944444446,
+"open_interest": 17845.361,
+"open_interest_limit": "1044495.5086",
+"open_interest_usd": "3417029.724280",
+"market_config": {
+"market_margin_mode": 0,
+"insurance_fund_account_index": 281474976710654,
+"liquidation_mode": 0,
+"force_reduce_only": false,
+"trading_hours": "",
+"funding_fee_discounts_enabled": false,
+"hidden": false,
+"rfq_enabled": true
+},
+"strategy_index": 5,
+"market_flags": 0,
+"funding_premium_multiplier": 50,
+"funding_clamp_small": "0.0500",
+"funding_clamp_big": "4.0000",
+"base_interest_rate": "0.0032"
+},
+{
+"symbol": "ETH",
+"market_id": 0,
+"market_type": "perp",
+"base_asset_id": 0,
+"quote_asset_id": 0,
+"status": "active",
+"taker_fee": "0.0000",
+"is_taker_fee_enabled": true,
+"maker_fee": "0.0000",
+"is_maker_fee_enabled": true,
+"liquidation_fee": "1.0000",
+"min_base_amount": "0.0020",
+"min_quote_amount": "10.000000",
+"order_quote_limit": "281474976.710655",
+"supported_size_decimals": 4,
+"supported_price_decimals": 2,
+"supported_quote_decimals": 6,
+"created_at": "1737098461100",
+"multiplier": "1.000000000000000000",
+"start_timestamp": 0,
+"end_timestamp": 0,
+"outcome": 0,
+"operator_account_index": 1,
+"fee_collector_account_index": 0,
+"settlement_cap": 0,
+"settlement_type": 0,
+"settlement_price": 0,
+"default_price": 0,
+"is_frozen": false,
+"market_deployer": "lighter",
+"size_decimals": 4,
+"price_decimals": 2,
+"quote_multiplier": 1,
+"default_initial_margin_fraction": 500,
+"min_initial_margin_fraction": 200,
+"maintenance_margin_fraction": 120,
+"closeout_margin_fraction": 80,
+"mark_price": "1622.34",
+"index_price": "1623.06",
+"last_trade_price": 1622.12,
+"daily_trades_count": 236712,
+"daily_base_token_volume": 161875.616,
+"daily_quote_token_volume": 266931154.850702,
+"daily_price_low": 1619.25,
+"daily_price_high": 1690.32,
+"daily_price_change": -2.550502471812923,
+"open_interest": 31421.0563,
+"open_interest_limit": "44415840.1062",
+"open_interest_usd": "101951272.955484",
+"market_config": {
+"market_margin_mode": 0,
+"insurance_fund_account_index": 281474976710655,
+"liquidation_mode": 0,
+"force_reduce_only": false,
+"trading_hours": "",
+"funding_fee_discounts_enabled": false,
+"hidden": false,
+"rfq_enabled": true
+},
+"strategy_index": 2,
+"market_flags": 0,
+"funding_premium_multiplier": 100,
+"funding_clamp_small": "0.0500",
+"funding_clamp_big": "4.0000",
+"base_interest_rate": "0.0100"
+},
+{
+"symbol": "CRCL",
+"market_id": 121,
+"market_type": "perp",
+"base_asset_id": 0,
+"quote_asset_id": 0,
+"status": "active",
+"taker_fee": "0.0000",
+"is_taker_fee_enabled": true,
+"maker_fee": "0.0000",
+"is_maker_fee_enabled": true,
+"liquidation_fee": "1.0000",
+"min_base_amount": "0.065",
+"min_quote_amount": "10.000000",
+"order_quote_limit": "50000000.000000",
+"supported_size_decimals": 3,
+"supported_price_decimals": 3,
+"supported_quote_decimals": 6,
+"created_at": "1767814866811",
+"multiplier": "1.000000000000000000",
+"start_timestamp": 0,
+"end_timestamp": 0,
+"outcome": 0,
+"operator_account_index": 1,
+"fee_collector_account_index": 0,
+"settlement_cap": 0,
+"settlement_type": 0,
+"settlement_price": 0,
+"default_price": 0,
+"is_frozen": false,
+"market_deployer": "lighter",
+"size_decimals": 3,
+"price_decimals": 3,
+"quote_multiplier": 1,
+"default_initial_margin_fraction": 1000,
+"min_initial_margin_fraction": 1000,
+"maintenance_margin_fraction": 600,
+"closeout_margin_fraction": 400,
+"mark_price": "48.392",
+"index_price": "48.359",
+"last_trade_price": 48.402,
+"daily_trades_count": 14552,
+"daily_base_token_volume": 100365.55500000001,
+"daily_quote_token_volume": 4950373.836671,
+"daily_price_low": 47.282,
+"daily_price_high": 50.681,
+"daily_price_change": -4.139407636493399,
+"open_interest": 23145.545,
+"open_interest_limit": "2066457.265",
+"open_interest_usd": "2240118.427280",
+"market_config": {
+"market_margin_mode": 0,
+"insurance_fund_account_index": 281474976710654,
+"liquidation_mode": 0,
+"force_reduce_only": false,
+"trading_hours": "",
+"funding_fee_discounts_enabled": false,
+"hidden": false,
+"rfq_enabled": true
+},
+"strategy_index": 5,
+"market_flags": 0,
+"funding_premium_multiplier": 50,
+"funding_clamp_small": "0.0500",
+"funding_clamp_big": "4.0000",
+"base_interest_rate": "0.0032"
+},
+{
+"symbol": "BTC",
+"market_id": 1,
+"market_type": "perp",
+"base_asset_id": 0,
+"quote_asset_id": 0,
+"status": "active",
+"taker_fee": "0.0000",
+"is_taker_fee_enabled": true,
+"maker_fee": "0.0000",
+"is_maker_fee_enabled": true,
+"liquidation_fee": "1.0000",
+"min_base_amount": "0.00007",
+"min_quote_amount": "10.000000",
+"order_quote_limit": "281474976.710655",
+"supported_size_decimals": 5,
+"supported_price_decimals": 1,
+"supported_quote_decimals": 6,
+"created_at": "1737098461107",
+"multiplier": "1.000000000000000000",
+"start_timestamp": 0,
+"end_timestamp": 0,
+"outcome": 0,
+"operator_account_index": 1,
+"fee_collector_account_index": 0,
+"settlement_cap": 0,
+"settlement_type": 0,
+"settlement_price": 0,
+"default_price": 0,
+"is_frozen": false,
+"market_deployer": "lighter",
+"size_decimals": 5,
+"price_decimals": 1,
+"quote_multiplier": 1,
+"default_initial_margin_fraction": 500,
+"min_initial_margin_fraction": 200,
+"maintenance_margin_fraction": 120,
+"closeout_margin_fraction": 80,
+"mark_price": "58047.1",
+"index_price": "58071.5",
+"last_trade_price": 58060.1,
+"daily_trades_count": 572963,
+"daily_base_token_volume": 18215.52873,
+"daily_quote_token_volume": 1082427812.111012,
+"daily_price_low": 58017.6,
+"daily_price_high": 60628.6,
+"daily_price_change": -3.577864774948801,
+"open_interest": 2014.15682,
+"open_interest_limit": "1241364.23762",
+"open_interest_usd": "233831924.692444",
+"market_config": {
+"market_margin_mode": 0,
+"insurance_fund_account_index": 281474976710655,
+"liquidation_mode": 0,
+"force_reduce_only": false,
+"trading_hours": "",
+"funding_fee_discounts_enabled": false,
+"hidden": false,
+"rfq_enabled": true
+},
+"strategy_index": 2,
+"market_flags": 0,
+"funding_premium_multiplier": 100,
+"funding_clamp_small": "0.0500",
+"funding_clamp_big": "4.0000",
+"base_interest_rate": "0.0100"
+},
+{
+"symbol": "MU",
+"market_id": 164,
+"market_type": "perp",
+"base_asset_id": 0,
+"quote_asset_id": 0,
+"status": "active",
+"taker_fee": "0.0000",
+"is_taker_fee_enabled": true,
+"maker_fee": "0.0000",
+"is_maker_fee_enabled": true,
+"liquidation_fee": "1.0000",
+"min_base_amount": "0.0060",
+"min_quote_amount": "10.000000",
+"order_quote_limit": "50000000.000000",
+"supported_size_decimals": 4,
+"supported_price_decimals": 2,
+"supported_quote_decimals": 6,
+"created_at": "1777566285723",
+"multiplier": "1.000000000000000000",
+"start_timestamp": 0,
+"end_timestamp": 0,
+"outcome": 0,
+"operator_account_index": 1,
+"fee_collector_account_index": 0,
+"settlement_cap": 0,
+"settlement_type": 0,
+"settlement_price": 0,
+"default_price": 0,
+"is_frozen": false,
+"market_deployer": "lighter",
+"size_decimals": 4,
+"price_decimals": 2,
+"quote_multiplier": 1,
+"default_initial_margin_fraction": 666,
+"min_initial_margin_fraction": 500,
+"maintenance_margin_fraction": 300,
+"closeout_margin_fraction": 200,
+"mark_price": "702.27",
+"index_price": "701.67",
+"last_trade_price": 702.4,
+"daily_trades_count": 22073,
+"daily_base_token_volume": 31992.9333,
+"daily_quote_token_volume": 21889095.156969,
+"daily_price_low": 655.69,
+"daily_price_high": 703.84,
+"daily_price_change": 4.659305946686931,
+"open_interest": 3756.7334,
+"open_interest_limit": "142395.3749",
+"open_interest_usd": "5276482.329636",
+"market_config": {
+"market_margin_mode": 0,
+"insurance_fund_account_index": 281474976710654,
+"liquidation_mode": 0,
+"force_reduce_only": false,
+"trading_hours": "",
+"funding_fee_discounts_enabled": false,
+"hidden": false,
+"rfq_enabled": true
+},
+"strategy_index": 5,
+"market_flags": 0,
+"funding_premium_multiplier": 50,
+"funding_clamp_small": "0.0500",
+"funding_clamp_big": "4.0000",
+"base_interest_rate": "0.0032"
+},
+{
+"symbol": "INTC",
+"market_id": 137,
+"market_type": "perp",
+"base_asset_id": 0,
+"quote_asset_id": 0,
+"status": "active",
+"taker_fee": "0.0000",
+"is_taker_fee_enabled": true,
+"maker_fee": "0.0000",
+"is_maker_fee_enabled": true,
+"liquidation_fee": "1.0000",
+"min_base_amount": "0.055",
+"min_quote_amount": "10.000000",
+"order_quote_limit": "50000000.000000",
+"supported_size_decimals": 3,
+"supported_price_decimals": 3,
+"supported_quote_decimals": 6,
+"created_at": "1770669512152",
+"multiplier": "1.000000000000000000",
+"start_timestamp": 0,
+"end_timestamp": 0,
+"outcome": 0,
+"operator_account_index": 1,
+"fee_collector_account_index": 0,
+"settlement_cap": 0,
+"settlement_type": 0,
+"settlement_price": 0,
+"default_price": 0,
+"is_frozen": false,
+"market_deployer": "lighter",
+"size_decimals": 3,
+"price_decimals": 3,
+"quote_multiplier": 1,
+"default_initial_margin_fraction": 1000,
+"min_initial_margin_fraction": 1000,
+"maintenance_margin_fraction": 600,
+"closeout_margin_fraction": 400,
+"mark_price": "59.000",
+"index_price": "58.945",
+"last_trade_price": 59.048,
+"daily_trades_count": 8702,
+"daily_base_token_volume": 83682.002,
+"daily_quote_token_volume": 4883029.095579,
+"daily_price_low": 57.445,
+"daily_price_high": 59.587,
+"daily_price_change": 1.0006328789148693,
+"open_interest": 30028.172,
+"open_interest_limit": "1694915.254",
+"open_interest_usd": "3543324.296000",
+"market_config": {
+"market_margin_mode": 0,
+"insurance_fund_account_index": 281474976710654,
+"liquidation_mode": 0,
+"force_reduce_only": false,
+"trading_hours": "",
+"funding_fee_discounts_enabled": false,
+"hidden": false,
+"rfq_enabled": true
+},
+"strategy_index": 5,
+"market_flags": 0,
+"funding_premium_multiplier": 50,
+"funding_clamp_small": "0.0500",
+"funding_clamp_big": "4.0000",
+"base_interest_rate": "0.0032"
+},
+{
+"symbol": "DRAM",
+"market_id": 195,
+"market_type": "perp",
+"base_asset_id": 0,
+"quote_asset_id": 0,
+"status": "active",
+"taker_fee": "0.0000",
+"is_taker_fee_enabled": true,
+"maker_fee": "0.0000",
+"is_maker_fee_enabled": true,
+"liquidation_fee": "1.0000",
+"min_base_amount": "0.100",
+"min_quote_amount": "10.000000",
+"order_quote_limit": "50000000.000000",
+"supported_size_decimals": 3,
+"supported_price_decimals": 3,
+"supported_quote_decimals": 6,
+"created_at": "1781190442885",
+"multiplier": "1.000000000000000000",
+"start_timestamp": 0,
+"end_timestamp": 0,
+"outcome": 0,
+"operator_account_index": 1,
+"fee_collector_account_index": 0,
+"settlement_cap": 0,
+"settlement_type": 0,
+"settlement_price": 0,
+"default_price": 0,
+"is_frozen": false,
+"market_deployer": "lighter",
+"size_decimals": 3,
+"price_decimals": 3,
+"quote_multiplier": 1,
+"default_initial_margin_fraction": 500,
+"min_initial_margin_fraction": 500,
+"maintenance_margin_fraction": 300,
+"closeout_margin_fraction": 200,
+"mark_price": "41.253",
+"index_price": "41.215",
+"last_trade_price": 41.259,
+"daily_trades_count": 10758,
+"daily_base_token_volume": 167017.825,
+"daily_quote_token_volume": 6682924.927417,
+"daily_price_low": 38.352,
+"daily_price_high": 41.402,
+"daily_price_change": 5.129185139886867,
+"open_interest": 22064.311,
+"open_interest_limit": "2424066.128",
+"open_interest_usd": "1820438.043366",
+"market_config": {
+"market_margin_mode": 0,
+"insurance_fund_account_index": 281474976710654,
+"liquidation_mode": 0,
+"force_reduce_only": false,
+"trading_hours": "",
+"funding_fee_discounts_enabled": false,
+"hidden": false,
+"rfq_enabled": true
+},
+"strategy_index": 5,
+"market_flags": 0,
+"funding_premium_multiplier": 50,
+"funding_clamp_small": "0.0500",
+"funding_clamp_big": "4.0000",
+"base_interest_rate": "0.0032"
+}
+]
+}
+}

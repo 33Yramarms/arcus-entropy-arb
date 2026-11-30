@@ -1,0 +1,834 @@
+{
+ "started_ms": 1796068259820,
+ "duration_s": 180.642,
+ "symbols": [
+  "NVDA",
+  "BTC",
+  "SNDK"
+ ],
+ "lighter_tier": "standard",
+ "preset": "none",
+ "q_usd": [
+  "1000"
+ ],
+ "samples": 180,
+ "evaluator_network_latency_ms": {
+  "arcus": 0,
+  "hyperliquid": 0,
+  "lighter": 0
+ },
+ "registry_sync": {
+  "checked": 9,
+  "critical": 0,
+  "warn": [
+   "BTC/HYPERLIQUID.min_notional: venue publishes no minimum (not compared)",
+   "NVDA/HYPERLIQUID.min_notional: venue publishes no minimum (not compared)",
+   "SNDK/HYPERLIQUID.min_notional: venue publishes no minimum (not compared)"
+  ]
+ },
+ "sessions": {
+  "arcus": {
+   "connects": 1,
+   "disconnects": 1,
+   "frames": 73155,
+   "bytes": 29552718,
+   "decode_errors": 0,
+   "sent": 10,
+   "json_pings": 0,
+   "watchdog_reconnects": 0,
+   "adapter_reconnects": 0,
+   "conn_errors": 0,
+   "unexpected_errors": 0,
+   "last_error": "stopped",
+   "sent_log": [
+    "{\"type\": \"subscribe\", \"channel\": \"l2OrderbookUpdates\", \"id\": \"NVDA-USD\", \"nLevels\": 100}",
+    "{\"type\": \"subscribe\", \"channel\": \"l2Orderbook\", \"id\": \"NVDA-USD\", \"nLevels\": 100}",
+    "{\"type\": \"subscribe\", \"channel\": \"oraclePrices\", \"id\": \"NVDA-USD\"}",
+    "{\"type\": \"subscribe\", \"channel\": \"l2OrderbookUpdates\", \"id\": \"BTC-USD\", \"nLevels\": 100}",
+    "{\"type\": \"subscribe\", \"channel\": \"l2Orderbook\", \"id\": \"BTC-USD\", \"nLevels\": 100}",
+    "{\"type\": \"subscribe\", \"channel\": \"oraclePrices\", \"id\": \"BTC-USD\"}",
+    "{\"type\": \"subscribe\", \"channel\": \"l2OrderbookUpdates\", \"id\": \"SNDK-USD\", \"nLevels\": 100}",
+    "{\"type\": \"subscribe\", \"channel\": \"l2Orderbook\", \"id\": \"SNDK-USD\", \"nLevels\": 100}",
+    "{\"type\": \"subscribe\", \"channel\": \"oraclePrices\", \"id\": \"SNDK-USD\"}",
+    "{\"type\": \"subscribe\", \"channel\": \"markets\"}"
+   ]
+  },
+  "hyperliquid": {
+   "connects": 1,
+   "disconnects": 1,
+   "frames": 2003,
+   "bytes": 612486,
+   "decode_errors": 0,
+   "sent": 10,
+   "json_pings": 35,
+   "watchdog_reconnects": 0,
+   "adapter_reconnects": 0,
+   "conn_errors": 0,
+   "unexpected_errors": 0,
+   "last_error": "stopped",
+   "sent_log": [
+    "{\"method\": \"subscribe\", \"subscription\": {\"type\": \"l2\", \"c\": \"io:NVDA\"}}",
+    "{\"method\": \"subscribe\", \"subscription\": {\"type\": \"l2\", \"c\": \"BTC\"}}",
+    "{\"method\": \"subscribe\", \"subscription\": {\"type\": \"l2\", \"c\": \"io:SNDK\"}}",
+    "{\"method\": \"subscribe\", \"subscription\": {\"type\": \"l2\", \"c\": \"io:TCNT\"}}",
+    "{\"method\": \"subscribe\", \"subscription\": {\"type\": \"l2\", \"c\": \"io:GPRO\"}}",
+    "{\"method\": \"subscribe\", \"subscription\": {\"type\": \"activeAssetCtx\", \"coin\": \"io:NVDA\"}}",
+    "{\"method\": \"subscribe\", \"subscription\": {\"type\": \"activeAssetCtx\", \"coin\": \"BTC\"}}",
+    "{\"method\": \"subscribe\", \"subscription\": {\"type\": \"activeAssetCtx\", \"coin\": \"io:SNDK\"}}",
+    "{\"method\": \"subscribe\", \"subscription\": {\"type\": \"activeAssetCtx\", \"coin\": \"io:TCNT\"}}",
+    "{\"method\": \"subscribe\", \"subscription\": {\"type\": \"activeAssetCtx\", \"coin\": \"io:GPRO\"}}"
+   ]
+  },
+  "lighter": {
+   "connects": 1,
+   "disconnects": 1,
+   "frames": 9684,
+   "bytes": 6638551,
+   "decode_errors": 0,
+   "sent": 6,
+   "json_pings": 0,
+   "watchdog_reconnects": 0,
+   "adapter_reconnects": 0,
+   "conn_errors": 0,
+   "unexpected_errors": 0,
+   "last_error": "stopped",
+   "sent_log": [
+    "{\"type\": \"subscribe\", \"channel\": \"order_book/110\"}",
+    "{\"type\": \"subscribe\", \"channel\": \"market_stats/110\"}",
+    "{\"type\": \"subscribe\", \"channel\": \"order_book/1\"}",
+    "{\"type\": \"subscribe\", \"channel\": \"market_stats/1\"}",
+    "{\"type\": \"subscribe\", \"channel\": \"order_book/11649\"}",
+    "{\"type\": \"subscribe\", \"channel\": \"market_stats/11649\"}"
+   ]
+  }
+ },
+ "frame_kinds": {
+  "arcus": {
+   "channel_data:l2OrderbookUpdates": 68907,
+   "channel_data:l2Orderbook": 2121,
+   "channel_data:oraclePrices": 2081,
+   "channel_data:markets": 35,
+   "subscribed:l2OrderbookUpdates": 3,
+   "subscribed:l2Orderbook": 3,
+   "subscribed:oraclePrices": 3,
+   "connected:None": 1,
+   "subscribed:markets": 1
+  },
+  "hyperliquid": {
+   "l2:c": 994,
+   "activeAssetCtx:coin,ctx": 885,
+   "l2:u": 74,
+   "pong:NoneType": 35,
+   "subscriptionResponse:method,subscription": 10,
+   "l2:s": 5
+  },
+  "lighter": {
+   "update/order_book:order_book": 9224,
+   "update/market_stats:market_stats": 453,
+   "subscribed/order_book:order_book": 3,
+   "subscribed/market_stats:market_stats": 3,
+   "connected:": 1
+  }
+ },
+ "hl_multiplex": {
+  "coins_on_one_socket": [
+   "BTC",
+   "io:GPRO",
+   "io:NVDA",
+   "io:SNDK",
+   "io:TCNT"
+  ],
+  "quiet_probe_coins": [
+   "io:TCNT",
+   "io:GPRO"
+  ],
+  "subscription_responses": 10,
+  "errors": [],
+  "unrouted": 0,
+  "per_coin": {
+   "io:NVDA": {
+    "snapshots": 1,
+    "diffs_plain_u": 11,
+    "diffs_compressed_c": 314,
+    "empty_diffs": 0,
+    "diff_gap_p50_ms": 547,
+    "diff_gap_p99_ms": 1089,
+    "diff_gap_max_ms": 1113,
+    "gaps_over_5s": 0,
+    "resyncs": 0,
+    "ctx_frames": 177,
+    "ctx_oraclePx_ok": 177,
+    "ctx_oraclePx_rate": "100.0%",
+    "ctx_funding_ok": 177,
+    "ctx_key_sets": {
+     "dayBaseVlm,dayNtlVlm,funding,impactPxs,markPx,midPx,openInterest,oraclePx,premium,prevDayPx": 177
+    }
+   },
+   "io:GPRO": {
+    "snapshots": 1,
+    "diffs_plain_u": 42,
+    "diffs_compressed_c": 16,
+    "empty_diffs": 0,
+    "diff_gap_p50_ms": 852,
+    "diff_gap_p99_ms": 31896,
+    "diff_gap_max_ms": 31896,
+    "gaps_over_5s": 9,
+    "resyncs": 0,
+    "ctx_frames": 177,
+    "ctx_oraclePx_ok": 177,
+    "ctx_oraclePx_rate": "100.0%",
+    "ctx_funding_ok": 177,
+    "ctx_key_sets": {
+     "dayBaseVlm,dayNtlVlm,funding,impactPxs,markPx,midPx,openInterest,oraclePx,premium,prevDayPx": 177
+    }
+   },
+   "BTC": {
+    "snapshots": 1,
+    "diffs_plain_u": 1,
+    "diffs_compressed_c": 331,
+    "empty_diffs": 0,
+    "diff_gap_p50_ms": 545,
+    "diff_gap_p99_ms": 810,
+    "diff_gap_max_ms": 969,
+    "gaps_over_5s": 0,
+    "resyncs": 0,
+    "ctx_frames": 177,
+    "ctx_oraclePx_ok": 177,
+    "ctx_oraclePx_rate": "100.0%",
+    "ctx_funding_ok": 177,
+    "ctx_key_sets": {
+     "dayBaseVlm,dayNtlVlm,funding,impactPxs,markPx,midPx,openInterest,oraclePx,premium,prevDayPx": 177
+    }
+   },
+   "io:SNDK": {
+    "snapshots": 1,
+    "diffs_plain_u": 2,
+    "diffs_compressed_c": 329,
+    "empty_diffs": 0,
+    "diff_gap_p50_ms": 545,
+    "diff_gap_p99_ms": 810,
+    "diff_gap_max_ms": 969,
+    "gaps_over_5s": 0,
+    "resyncs": 0,
+    "ctx_frames": 177,
+    "ctx_oraclePx_ok": 177,
+    "ctx_oraclePx_rate": "100.0%",
+    "ctx_funding_ok": 177,
+    "ctx_key_sets": {
+     "dayBaseVlm,dayNtlVlm,funding,impactPxs,markPx,midPx,openInterest,oraclePx,premium,prevDayPx": 177
+    }
+   },
+   "io:TCNT": {
+    "snapshots": 1,
+    "diffs_plain_u": 18,
+    "diffs_compressed_c": 4,
+    "empty_diffs": 0,
+    "diff_gap_p50_ms": 1032,
+    "diff_gap_p99_ms": 49833,
+    "diff_gap_max_ms": 49833,
+    "gaps_over_5s": 5,
+    "resyncs": 0,
+    "ctx_frames": 177,
+    "ctx_oraclePx_ok": 177,
+    "ctx_oraclePx_rate": "100.0%",
+    "ctx_funding_ok": 177,
+    "ctx_key_sets": {
+     "dayBaseVlm,dayNtlVlm,funding,impactPxs,markPx,midPx,openInterest,oraclePx,premium,prevDayPx": 177
+    }
+   }
+  }
+ },
+ "arcus_oraclePrices": {
+  "frames": 2084,
+  "rows": 2084,
+  "rows_subscribed": 2084,
+  "parsed_ok": 2084,
+  "with_oracleEpoch": 1559,
+  "without_oracleEpoch": 525,
+  "parse_rate": "100.0%",
+  "contents_key_sets": {
+   "epoch,prices": 2084
+  },
+  "row_key_sets": {
+   "markPrice,marketDisplayName,marketId,price": 3,
+   "markEpochNanos,markPrice,marketDisplayName,marketId,oracleEpoch,price": 1559,
+   "markEpochNanos,markPrice,marketDisplayName,marketId,price": 522
+  }
+ },
+ "lighter_market_stats": {
+  "frames": 456,
+  "index_ok": 456,
+  "funding_ok": 456
+ },
+ "lighter_markets": {
+  "NVDA": {
+   "gaps": 0,
+   "resubscribes": 0,
+   "updates": 2807,
+   "dropped_while_resyncing": 0
+  },
+  "BTC": {
+   "gaps": 0,
+   "resubscribes": 0,
+   "updates": 3505,
+   "dropped_while_resyncing": 0
+  },
+  "SNDK": {
+   "gaps": 0,
+   "resubscribes": 0,
+   "updates": 2912,
+   "dropped_while_resyncing": 0
+  }
+ },
+ "arcus_markets": {
+  "NVDA-USD": {
+   "gaps": 0,
+   "baseline_gaps": 1,
+   "hb_confirmed": 205,
+   "hb_mismatch": 0,
+   "stall_rebuilds": 0
+  },
+  "BTC-USD": {
+   "gaps": 0,
+   "baseline_gaps": 1,
+   "hb_confirmed": 269,
+   "hb_mismatch": 0,
+   "stall_rebuilds": 0
+  },
+  "SNDK-USD": {
+   "gaps": 0,
+   "baseline_gaps": 1,
+   "hb_confirmed": 161,
+   "hb_mismatch": 0,
+   "stall_rebuilds": 0
+  }
+ },
+ "readiness": {
+  "arcus/BTC": {
+   "healthy_rate": "99.4%",
+   "NOT_READY": 1,
+   "HEALTHY": 179,
+   "first_healthy_after_ms": 2014
+  },
+  "arcus/NVDA": {
+   "healthy_rate": "99.4%",
+   "NOT_READY": 1,
+   "HEALTHY": 179,
+   "first_healthy_after_ms": 2014
+  },
+  "arcus/SNDK": {
+   "healthy_rate": "99.4%",
+   "NOT_READY": 1,
+   "HEALTHY": 179,
+   "first_healthy_after_ms": 2014
+  },
+  "hyperliquid/BTC": {
+   "healthy_rate": "100.0%",
+   "HEALTHY": 180,
+   "first_healthy_after_ms": 1000
+  },
+  "hyperliquid/NVDA": {
+   "healthy_rate": "100.0%",
+   "HEALTHY": 180,
+   "first_healthy_after_ms": 1000
+  },
+  "hyperliquid/SNDK": {
+   "healthy_rate": "100.0%",
+   "HEALTHY": 180,
+   "first_healthy_after_ms": 1000
+  },
+  "lighter/BTC": {
+   "healthy_rate": "100.0%",
+   "HEALTHY": 180,
+   "first_healthy_after_ms": 1000
+  },
+  "lighter/NVDA": {
+   "healthy_rate": "100.0%",
+   "HEALTHY": 180,
+   "first_healthy_after_ms": 1000
+  },
+  "lighter/SNDK": {
+   "healthy_rate": "100.0%",
+   "HEALTHY": 180,
+   "first_healthy_after_ms": 1000
+  }
+ },
+ "pair_active_rate": {
+  "BTC ARCUS\u2194HYPERLIQUID": "99.4%",
+  "BTC ARCUS\u2194LIGHTER": "99.4%",
+  "BTC HYPERLIQUID\u2194LIGHTER": "100.0%",
+  "NVDA ARCUS\u2194HYPERLIQUID": "99.4%",
+  "NVDA ARCUS\u2194LIGHTER": "99.4%",
+  "NVDA HYPERLIQUID\u2194LIGHTER": "100.0%",
+  "SNDK ARCUS\u2194HYPERLIQUID": "99.4%",
+  "SNDK ARCUS\u2194LIGHTER": "99.4%",
+  "SNDK HYPERLIQUID\u2194LIGHTER": "100.0%"
+ },
+ "oracle_deviation_bps": {
+  "BTC ARCUS\u2194HYPERLIQUID": {
+   "median": "10.92",
+   "max": "13.68",
+   "n": 179
+  },
+  "BTC ARCUS\u2194LIGHTER": {
+   "median": "10.50",
+   "max": "11.71",
+   "n": 179
+  },
+  "BTC HYPERLIQUID\u2194LIGHTER": {
+   "median": "0.50",
+   "max": "3.28",
+   "n": 180
+  },
+  "NVDA ARCUS\u2194HYPERLIQUID": {
+   "median": "1.98",
+   "max": "5.96",
+   "n": 179
+  },
+  "NVDA ARCUS\u2194LIGHTER": {
+   "median": "0.33",
+   "max": "1.72",
+   "n": 179
+  },
+  "NVDA HYPERLIQUID\u2194LIGHTER": {
+   "median": "1.72",
+   "max": "5.62",
+   "n": 180
+  },
+  "SNDK ARCUS\u2194HYPERLIQUID": {
+   "median": "3.30",
+   "max": "16.55",
+   "n": 179
+  },
+  "SNDK ARCUS\u2194LIGHTER": {
+   "median": "1.10",
+   "max": "9.89",
+   "n": 179
+  },
+  "SNDK HYPERLIQUID\u2194LIGHTER": {
+   "median": "3.30",
+   "max": "16.55",
+   "n": 180
+  }
+ },
+ "evaluator": {
+  "rows_total": {
+   "ARBITRAGE": 2688,
+   "LOW_WEAR_HEDGE": 1614
+  },
+  "masked_reasons_top": {
+   "BTC ARCUS\u2194LIGHTER: ARCUS=NOT_READY": 1,
+   "BTC ARCUS\u2194HYPERLIQUID: ARCUS=NOT_READY": 1,
+   "NVDA ARCUS\u2194LIGHTER: ARCUS=NOT_READY": 1,
+   "NVDA ARCUS\u2194HYPERLIQUID: ARCUS=NOT_READY": 1,
+   "SNDK ARCUS\u2194LIGHTER: ARCUS=NOT_READY": 1,
+   "SNDK ARCUS\u2194HYPERLIQUID: ARCUS=NOT_READY": 1
+  },
+  "final_views_top": {
+   "ARBITRAGE": [
+    {
+     "symbol": "NVDA",
+     "pair": "ARCUS\u2194HYPERLIQUID",
+     "buy": "ARCUS",
+     "sell": "HYPERLIQUID",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "10.90",
+     "basis_now_bps": "12.27",
+     "basis_center_bps": "11.91",
+     "open_cross_bps": "1.36",
+     "close_cross_bps": "1.36",
+     "fees_bps": "6.30",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "0.00",
+     "round_trip_wear_bps": "11.02",
+     "net_bps": "-10.67",
+     "risk_adjusted_net_bps": "-11.20"
+    },
+    {
+     "symbol": "NVDA",
+     "pair": "ARCUS\u2194HYPERLIQUID",
+     "buy": "HYPERLIQUID",
+     "sell": "ARCUS",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "-13.63",
+     "basis_now_bps": "-12.26",
+     "basis_center_bps": "-11.91",
+     "open_cross_bps": "1.36",
+     "close_cross_bps": "1.36",
+     "fees_bps": "6.30",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "0.00",
+     "round_trip_wear_bps": "11.02",
+     "net_bps": "-11.37",
+     "risk_adjusted_net_bps": "-11.90"
+    },
+    {
+     "symbol": "SNDK",
+     "pair": "ARCUS\u2194HYPERLIQUID",
+     "buy": "ARCUS",
+     "sell": "HYPERLIQUID",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "14.27",
+     "basis_now_bps": "15.96",
+     "basis_center_bps": "15.65",
+     "open_cross_bps": "1.70",
+     "close_cross_bps": "1.70",
+     "fees_bps": "6.30",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "0.00",
+     "round_trip_wear_bps": "11.69",
+     "net_bps": "-11.37",
+     "risk_adjusted_net_bps": "-12.39"
+    },
+    {
+     "symbol": "NVDA",
+     "pair": "HYPERLIQUID\u2194LIGHTER",
+     "buy": "LIGHTER",
+     "sell": "HYPERLIQUID",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "-1.46",
+     "basis_now_bps": "-0.01",
+     "basis_center_bps": "-0.40",
+     "open_cross_bps": "1.46",
+     "close_cross_bps": "1.46",
+     "fees_bps": "1.80",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "6.00",
+     "round_trip_wear_bps": "12.72",
+     "net_bps": "-12.33",
+     "risk_adjusted_net_bps": "-12.92"
+    },
+    {
+     "symbol": "SNDK",
+     "pair": "ARCUS\u2194HYPERLIQUID",
+     "buy": "HYPERLIQUID",
+     "sell": "ARCUS",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "-17.66",
+     "basis_now_bps": "-15.96",
+     "basis_center_bps": "-15.65",
+     "open_cross_bps": "1.69",
+     "close_cross_bps": "1.69",
+     "fees_bps": "6.30",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "0.00",
+     "round_trip_wear_bps": "11.69",
+     "net_bps": "-12.01",
+     "risk_adjusted_net_bps": "-13.03"
+    },
+    {
+     "symbol": "NVDA",
+     "pair": "HYPERLIQUID\u2194LIGHTER",
+     "buy": "HYPERLIQUID",
+     "sell": "LIGHTER",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "-1.45",
+     "basis_now_bps": "0.01",
+     "basis_center_bps": "0.40",
+     "open_cross_bps": "1.46",
+     "close_cross_bps": "1.46",
+     "fees_bps": "1.80",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "6.00",
+     "round_trip_wear_bps": "12.72",
+     "net_bps": "-13.11",
+     "risk_adjusted_net_bps": "-13.71"
+    },
+    {
+     "symbol": "NVDA",
+     "pair": "ARCUS\u2194LIGHTER",
+     "buy": "LIGHTER",
+     "sell": "ARCUS",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "-13.03",
+     "basis_now_bps": "-12.27",
+     "basis_center_bps": "-12.40",
+     "open_cross_bps": "0.76",
+     "close_cross_bps": "0.76",
+     "fees_bps": "4.50",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "6.00",
+     "round_trip_wear_bps": "14.02",
+     "net_bps": "-13.89",
+     "risk_adjusted_net_bps": "-14.24"
+    },
+    {
+     "symbol": "NVDA",
+     "pair": "ARCUS\u2194LIGHTER",
+     "buy": "ARCUS",
+     "sell": "LIGHTER",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "11.51",
+     "basis_now_bps": "12.27",
+     "basis_center_bps": "12.40",
+     "open_cross_bps": "0.76",
+     "close_cross_bps": "0.76",
+     "fees_bps": "4.50",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "6.00",
+     "round_trip_wear_bps": "14.02",
+     "net_bps": "-14.15",
+     "risk_adjusted_net_bps": "-14.50"
+    },
+    {
+     "symbol": "SNDK",
+     "pair": "HYPERLIQUID\u2194LIGHTER",
+     "buy": "LIGHTER",
+     "sell": "HYPERLIQUID",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "2.86",
+     "basis_now_bps": "5.32",
+     "basis_center_bps": "4.77",
+     "open_cross_bps": "2.46",
+     "close_cross_bps": "2.46",
+     "fees_bps": "1.80",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "6.00",
+     "round_trip_wear_bps": "14.72",
+     "net_bps": "-14.16",
+     "risk_adjusted_net_bps": "-15.08"
+    },
+    {
+     "symbol": "SNDK",
+     "pair": "HYPERLIQUID\u2194LIGHTER",
+     "buy": "HYPERLIQUID",
+     "sell": "LIGHTER",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "-7.78",
+     "basis_now_bps": "-5.32",
+     "basis_center_bps": "-4.77",
+     "open_cross_bps": "2.46",
+     "close_cross_bps": "2.46",
+     "fees_bps": "1.80",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "6.00",
+     "round_trip_wear_bps": "14.71",
+     "net_bps": "-15.27",
+     "risk_adjusted_net_bps": "-16.18"
+    }
+   ],
+   "LOW_WEAR_HEDGE": [
+    {
+     "symbol": "NVDA",
+     "pair": "ARCUS\u2194HYPERLIQUID",
+     "buy": "HYPERLIQUID",
+     "sell": "ARCUS",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "-13.63",
+     "basis_now_bps": "-12.26",
+     "basis_center_bps": "-11.91",
+     "open_cross_bps": "1.36",
+     "close_cross_bps": "1.36",
+     "fees_bps": "6.30",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "0.00",
+     "round_trip_wear_bps": "11.02",
+     "net_bps": "-11.37",
+     "risk_adjusted_net_bps": "-11.90"
+    },
+    {
+     "symbol": "SNDK",
+     "pair": "ARCUS\u2194HYPERLIQUID",
+     "buy": "HYPERLIQUID",
+     "sell": "ARCUS",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "-17.66",
+     "basis_now_bps": "-15.96",
+     "basis_center_bps": "-15.65",
+     "open_cross_bps": "1.69",
+     "close_cross_bps": "1.69",
+     "fees_bps": "6.30",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "0.00",
+     "round_trip_wear_bps": "11.69",
+     "net_bps": "-12.01",
+     "risk_adjusted_net_bps": "-13.03"
+    },
+    {
+     "symbol": "NVDA",
+     "pair": "HYPERLIQUID\u2194LIGHTER",
+     "buy": "HYPERLIQUID",
+     "sell": "LIGHTER",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "-1.45",
+     "basis_now_bps": "0.01",
+     "basis_center_bps": "0.40",
+     "open_cross_bps": "1.46",
+     "close_cross_bps": "1.46",
+     "fees_bps": "1.80",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "6.00",
+     "round_trip_wear_bps": "12.72",
+     "net_bps": "-13.11",
+     "risk_adjusted_net_bps": "-13.71"
+    },
+    {
+     "symbol": "NVDA",
+     "pair": "ARCUS\u2194LIGHTER",
+     "buy": "ARCUS",
+     "sell": "LIGHTER",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "11.51",
+     "basis_now_bps": "12.27",
+     "basis_center_bps": "12.40",
+     "open_cross_bps": "0.76",
+     "close_cross_bps": "0.76",
+     "fees_bps": "4.50",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "6.00",
+     "round_trip_wear_bps": "14.02",
+     "net_bps": "-14.15",
+     "risk_adjusted_net_bps": "-14.50"
+    },
+    {
+     "symbol": "SNDK",
+     "pair": "HYPERLIQUID\u2194LIGHTER",
+     "buy": "HYPERLIQUID",
+     "sell": "LIGHTER",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "-7.78",
+     "basis_now_bps": "-5.32",
+     "basis_center_bps": "-4.77",
+     "open_cross_bps": "2.46",
+     "close_cross_bps": "2.46",
+     "fees_bps": "1.80",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "6.00",
+     "round_trip_wear_bps": "14.71",
+     "net_bps": "-15.27",
+     "risk_adjusted_net_bps": "-16.18"
+    },
+    {
+     "symbol": "SNDK",
+     "pair": "ARCUS\u2194LIGHTER",
+     "buy": "LIGHTER",
+     "sell": "ARCUS",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "-12.51",
+     "basis_now_bps": "-10.65",
+     "basis_center_bps": "-10.77",
+     "open_cross_bps": "1.86",
+     "close_cross_bps": "1.86",
+     "fees_bps": "4.50",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "6.00",
+     "round_trip_wear_bps": "16.22",
+     "net_bps": "-16.09",
+     "risk_adjusted_net_bps": "-16.40"
+    },
+    {
+     "symbol": "BTC",
+     "pair": "ARCUS\u2194LIGHTER",
+     "buy": "ARCUS",
+     "sell": "LIGHTER",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "6.93",
+     "basis_now_bps": "6.95",
+     "basis_center_bps": "7.17",
+     "open_cross_bps": "0.02",
+     "close_cross_bps": "0.02",
+     "fees_bps": "9.00",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "6.00",
+     "round_trip_wear_bps": "17.03",
+     "net_bps": "-17.25",
+     "risk_adjusted_net_bps": "-17.60"
+    },
+    {
+     "symbol": "BTC",
+     "pair": "HYPERLIQUID\u2194LIGHTER",
+     "buy": "HYPERLIQUID",
+     "sell": "LIGHTER",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "0.17",
+     "basis_now_bps": "0.27",
+     "basis_center_bps": "0.80",
+     "open_cross_bps": "0.09",
+     "close_cross_bps": "0.09",
+     "fees_bps": "9.00",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "6.00",
+     "round_trip_wear_bps": "17.19",
+     "net_bps": "-17.72",
+     "risk_adjusted_net_bps": "-18.24"
+    },
+    {
+     "symbol": "BTC",
+     "pair": "ARCUS\u2194HYPERLIQUID",
+     "buy": "ARCUS",
+     "sell": "HYPERLIQUID",
+     "q_usd": "1000",
+     "status": "OK",
+     "open_spread_bps": "6.59",
+     "basis_now_bps": "6.68",
+     "basis_center_bps": "6.54",
+     "open_cross_bps": "0.09",
+     "close_cross_bps": "0.09",
+     "fees_bps": "18.00",
+     "slippage_bps": "2.00",
+     "latency_penalty_bps": "0.00",
+     "round_trip_wear_bps": "20.19",
+     "net_bps": "-20.05",
+     "risk_adjusted_net_bps": "-20.49"
+    }
+   ]
+  }
+ },
+ "events": {
+  "arcus:baseline": 6,
+  "arcus:baseline_gap_resync": 3,
+  "arcus:connected": 1,
+  "arcus:disconnected": 1,
+  "hyperliquid:connected": 1,
+  "hyperliquid:disconnected": 1,
+  "lighter:connected": 1,
+  "lighter:disconnected": 1,
+  "lighter:snapshot": 3
+ },
+ "event_log_head": [
+  "hyperliquid connected wss://api.hyperliquid.xyz/ws",
+  "lighter connected wss://mainnet.zklighter.elliot.ai/stream?readonly=true",
+  "lighter snapshot NVDA: nonce=29430742092",
+  "lighter snapshot SNDK: nonce=29430742088",
+  "arcus connected wss://api.arcus.xyz/v1/ws",
+  "lighter snapshot BTC: nonce=29430742088",
+  "arcus baseline NVDA-USD: seq=518170388 provisional=True",
+  "arcus baseline BTC-USD: seq=1018049969 provisional=True",
+  "arcus baseline SNDK-USD: seq=1194268202 provisional=True",
+  "arcus baseline_gap_resync NVDA-USD: first delta 518170396",
+  "arcus baseline_gap_resync SNDK-USD: first delta 1194268212",
+  "arcus baseline_gap_resync BTC-USD: first delta 1018049972",
+  "arcus baseline BTC-USD: seq=1018049974 provisional=False",
+  "arcus baseline NVDA-USD: seq=518170396 provisional=True",
+  "arcus baseline SNDK-USD: seq=1194268216 provisional=False",
+  "lighter disconnected stopped",
+  "hyperliquid disconnected stopped",
+  "arcus disconnected stopped"
+ ],
+ "store": {
+  "enqueued": 13348,
+  "written": 13348,
+  "batches": 48,
+  "dropped_rows": 0,
+  "retries": 0
+ },
+ "db": "reports/smoke_live_us_box_180s/smoke.sqlite"
+}

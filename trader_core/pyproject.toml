@@ -1,9 +1,12 @@
 [project]
 name = "trader-core"
 version = "0.1.0"
-description = "Sprint 3B: Arcus x Entropy(Hyperliquid) x Lighter multi-venue core (READ-ONLY, Decimal-only, no network I/O)"
+description = "Arcus x Entropy(Hyperliquid) x Lighter multi-venue core (READ-ONLY, Decimal-only; network I/O only in live_transport.py)"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "aiohttp>=3.9",
+    "websockets>=12",
+]
 
 [dependency-groups]
 dev = ["pytest>=8", "pyflakes>=3"]

@@ -1,7 +1,10 @@
 """Shared builders: registry with BTC / NVDA on all three venues and frame builders using the VERIFIED field names
 (Arcus l2OrderbookUpdates / l2Orderbook, HL l2 WsBook / WsL2Diff, Lighter order_book). Spec numbers below are test
-fixtures (Arcus BTC/NVDA values mirror phase0_probe tests; Lighter BTC 5/1 decimals and $10 minimum are live-verified;
-NVDA Lighter decimals are fixture values)."""
+fixtures (Arcus BTC/NVDA values mirror phase0_probe tests; Lighter BTC 5/1 decimals and $10 minimum are live-verified).
+Sprint 4A: the Lighter NVDA spec is the LIVE-MEASURED one (orderBookDetails 2026-12-01: price_decimals 3 -> tick 0.001,
+size_decimals 3 -> lot 0.001, min_quote_amount 10, market_id 110; see config/instruments.json and
+tests/fixtures/rest_specs_trimmed.json) — the Sprint 3B fabricated tick 0.01 is gone. Arcus NVDA market_id 9 below is a
+TEST-ONLY routing id (live: 28); the production registry is built from config/instruments.json."""
 from __future__ import annotations
 
 from decimal import Decimal
@@ -32,7 +35,7 @@ def make_registry(lighter_tier: str = "standard") -> InstrumentRegistry:
     reg.register(CanonicalInstrument("NVDA", AssetClass.US_EQUITY_ETF, (
         VenueInstrument(A, "NVDA-USD", "USD", D(1), D("0.01"), D("0.0000001"), D(5), market_id=9, fee_class="equity"),
         VenueInstrument(H, "io:NVDA", "USDC", D(1), nv_tick, nv_lot, D(10), fee_class="io"),
-        VenueInstrument(L, "NVDA", "USDC", D(1), D("0.01"), D("0.001"), D(10), market_id=110),
+        VenueInstrument(L, "NVDA", "USDC", D(1), D("0.001"), D("0.001"), D(10), market_id=110),   # live 2026-12-01
     )))
     return reg
 

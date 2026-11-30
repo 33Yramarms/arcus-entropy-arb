@@ -264,6 +264,7 @@ class TradeIntent:
     expected_slippage_bps: Decimal
     expected_net_bps: Decimal
     ts_ms: int
+    opens_position: bool = True          # False = reduce-only unwind (exempt from the stablecoin depeg breaker)
 
     def __post_init__(self) -> None:
         require_decimal("buy_notional_usd", self.buy_notional_usd)

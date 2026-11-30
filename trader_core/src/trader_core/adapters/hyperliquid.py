@@ -1,0 +1,193 @@
+"""Hyperliquid (core dex "" + Entropy HIP-3 dex "io") read-only adapter: ONE connection, MANY coins.
+
+Protocol (hyperliquid-docs websocket/subscriptions.md item 23, verified per coin in Sprint 1–2):
+* subscribe ``{"method": "subscribe", "subscription": {"type": "l2", "c": <coin>}}`` per coin; frames arrive with
+  ``channel == "l2"`` and ``data`` = ``{"s": WsBook}`` (snapshot, ≤ 20 levels/side, ``WsBook.coin``) or
+  ``{"u": WsL2Diff}`` / ``{"c": base64(raw-deflate(WsL2Diff))}`` with ``WsL2Diff.c`` = coin, ``t`` = time,
+  ``r`` = [bid idx, ask idx] removed (positions in the PREVIOUS sorted book), ``l`` = [bids, asks] upserts by price.
+* Routing prototype: every frame is dispatched by its coin (``s.coin`` / ``u.c`` / decoded ``c.c``) to that coin's own
+  book; an unknown coin is counted and dropped. Multiple ``l2`` subscriptions on one socket follow the generic
+  subscribe docs but have NOT been exercised live by this project (Sprint 2 used one socket per coin):
+  [待实测确认] — TODO: VERIFY_FROM_DOCS (live multi-coin socket test).
+* Validation on BOTH paths (Sprint 2 fix + this sprint's snapshot fix): every level must have price > 0 and
+  size >= 0 (snapshot sizes must be > 0 to be kept); a bad level invalidates ONLY that coin and re-requests it with the
+  documented ``unsubscribe`` + ``subscribe`` (first message after subscribing is a snapshot). Diff before snapshot,
+  or a remove index outside the previous book, is handled the same way.
+* No sequence number exists on HL ``l2``; the book is proven current by each applied diff and by any frame on the
+  connection (pong / ctx) while valid (Sprint 1.5 rule: a quiet book on a healthy connection is current).
+* Keepalive: HL requires the application ping ``{"method": "ping"}`` (docs: < 60 s); 5 s cadence + 15 s watchdog
+  (Sprint 2). Funding / oracle: ``activeAssetCtx`` ``ctx.funding`` (verified live) and ``ctx.oraclePx`` (documented
+  ``PerpsAssetCtx`` field, not yet read live: TODO: VERIFY_FROM_DOCS).
+"""
+from __future__ import annotations
+
+import base64
+import json
+import zlib
+from dataclasses import dataclass
+from typing import Any
+
+from trader_core.adapters.base import (BookIntegrityError, FeedResult, KeepAlivePolicy, LocalBook, VenueFeedAdapter,
+                                       level)
+from trader_core.dec import D_opt, loads
+from trader_core.models import VenueId
+
+HL_PING_EVERY_MS = 5_000
+HL_WATCHDOG_MS = 15_000
+
+
+def hl_decode(payload: str) -> Any:
+    """base64 -> raw DEFLATE (RFC 1951, wbits=-15) -> UTF-8 JSON (Decimal numbers)."""
+    return loads(zlib.decompress(base64.b64decode(payload), wbits=-15).decode("utf-8"))
+
+
+@dataclass
+class _HlCoin:
+    book: LocalBook
+    diffs: int = 0
+    resyncs: int = 0
+    dropped_while_resyncing: int = 0
+    awaiting_snapshot: bool = True
+
+
+class HyperliquidAdapter(VenueFeedAdapter):
+    venue = VenueId.HYPERLIQUID
+    keepalive = KeepAlivePolicy(native_ping_interval_s=None, json_ping_interval_ms=HL_PING_EVERY_MS,
+                                json_ping_message=json.dumps({"method": "ping"}), watchdog_ms=HL_WATCHDOG_MS,
+                                note="HL docs require an application ping (< 60 s); Sprint 2: 5 s ping, 15 s watchdog")
+
+    def __init__(self, coins: list[str], with_ctx: bool = True) -> None:
+        super().__init__()
+        self.with_ctx = with_ctx
+        self.coins = {c: _HlCoin(LocalBook(VenueId.HYPERLIQUID, c)) for c in coins}
+        self.unrouted = 0
+
+    def books(self) -> dict[str, LocalBook]:
+        return {c: st.book for c, st in self.coins.items()}
+
+    def _sub(self, coin: str) -> dict[str, Any]:
+        return {"type": "l2", "c": coin}
+
+    def subscribe_messages(self) -> list[dict[str, Any]]:
+        out = [{"method": "subscribe", "subscription": self._sub(c)} for c in self.coins]
+        if self.with_ctx:
+            out += [{"method": "subscribe", "subscription": {"type": "activeAssetCtx", "coin": c}} for c in self.coins]
+        return out
+
+    def on_disconnected(self) -> tuple[str, ...]:
+        for st in self.coins.values():
+            st.awaiting_snapshot = True
+        return super().on_disconnected()
+
+    # ------------------------------------------------------------------ routing
+    @staticmethod
+    def route_coin(data: Any) -> str | None:
+        """Coin of an ``l2`` frame payload (``s.coin`` / ``u.c``); compressed frames are routed after decoding."""
+        if not isinstance(data, dict):
+            return None
+        if isinstance(data.get("s"), dict):
+            c = data["s"].get("coin")
+        elif isinstance(data.get("u"), dict):
+            c = data["u"].get("c")
+        else:
+            return None
+        return c if isinstance(c, str) else None
+
+    def _handle(self, msg: dict[str, Any], recv_ms: int) -> FeedResult:
+        ch, data = msg.get("channel"), msg.get("data")
+        proven = self._prove_connection(recv_ms)
+        if ch == "error":
+            return FeedResult(events=(("server_error", None, str(msg)[:300]),), error=True)
+        if ch == "activeAssetCtx" and isinstance(data, dict):
+            return self._ctx(data)
+        if ch != "l2" or not isinstance(data, dict):
+            return FeedResult(updated=proven)
+        if isinstance(data.get("c"), str):
+            try:
+                data = {"u": hl_decode(data["c"])}
+            except (ValueError, zlib.error, UnicodeDecodeError) as exc:
+                return FeedResult(events=(("payload_error", None, f"undecodable compressed diff: {exc}"),),
+                                  error=True)
+        coin = self.route_coin(data)
+        st = self.coins.get(coin) if coin is not None else None
+        if st is None:
+            self.unrouted += 1
+            return FeedResult(events=(("unrouted", coin, "l2 frame for an unsubscribed / unknown coin"),))
+        assert coin is not None
+        try:
+            if "s" in data:
+                self._snapshot(st, data["s"], recv_ms)
+                return FeedResult(updated=(coin,))
+            if st.awaiting_snapshot:                       # diffs before the (re)subscribe snapshot are dropped
+                st.dropped_while_resyncing += 1
+                return FeedResult(updated=proven)
+            self._diff(st, data["u"], recv_ms)
+            return FeedResult(updated=(coin,))
+        except (BookIntegrityError, ValueError, TypeError, KeyError, IndexError) as exc:
+            return self._resync(coin, st, f"{type(exc).__name__}: {exc}")
+
+    def _prove_connection(self, recv_ms: int) -> tuple[str, ...]:
+        out = []
+        for c, st in self.coins.items():
+            if st.book.ready:
+                st.book.confirmed_ms = st.book.recv_ms = recv_ms
+                out.append(c)
+        return tuple(out)
+
+    def _resync(self, coin: str, st: _HlCoin, reason: str) -> FeedResult:
+        st.book.invalidate()
+        st.awaiting_snapshot = True
+        st.resyncs += 1
+        sub = self._sub(coin)
+        return FeedResult(invalidated=(coin,), error=True, events=(("resubscribe", coin, reason[:300]),),
+                          outgoing=({"method": "unsubscribe", "subscription": sub},
+                                    {"method": "subscribe", "subscription": sub}))
+
+    def _snapshot(self, st: _HlCoin, wsbook: dict[str, Any], recv_ms: int) -> None:
+        levels = wsbook.get("levels")
+        if not isinstance(levels, list) or len(levels) != 2:
+            raise BookIntegrityError("WsBook.levels must be [bids, asks]")
+        sides = []
+        for rows in levels:
+            parsed = [level(r["px"], r["sz"]) for r in rows or []]
+            if any(s <= 0 for _p, s in parsed):                # snapshot levels must carry a positive size
+                raise BookIntegrityError("non-positive size in l2 snapshot")
+            sides.append(parsed)
+        b = st.book
+        b.invalidate()
+        b.replace(sides[0], sides[1])
+        b.check_not_crossed()
+        t = wsbook.get("time")
+        b.exchange_ts_ms = t if isinstance(t, int) and not isinstance(t, bool) else None
+        b.valid, b.provisional = True, False
+        b.recv_ms = b.confirmed_ms = recv_ms
+        st.awaiting_snapshot = False
+
+    def _diff(self, st: _HlCoin, diff: dict[str, Any], recv_ms: int) -> None:
+        b = st.book
+        removes = diff.get("r") or [[], []]
+        upserts = diff.get("l") or [[], []]
+        # validate every upsert BEFORE mutating anything (a bad frame never half-applies)
+        parsed = [[level(lv["p"], lv["s"]) for lv in (upserts[i] or [])] for i in (0, 1)]
+        for i, (side, ordered) in enumerate(((b.bids, b.sorted_bids()), (b.asks, b.sorted_asks()))):
+            for idx in removes[i] or []:
+                if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 or idx >= len(ordered):
+                    raise BookIntegrityError(f"remove index {idx!r} outside previous book ({len(ordered)} levels)")
+                side.pop(ordered[idx][0], None)
+            for p, s in parsed[i]:
+                b.upsert(side, p, s)
+        b.check_not_crossed()
+        t = diff.get("t")
+        b.exchange_ts_ms = t if isinstance(t, int) and not isinstance(t, bool) else b.exchange_ts_ms
+        b.recv_ms = b.confirmed_ms = recv_ms
+        st.diffs += 1
+
+    def _ctx(self, data: dict[str, Any]) -> FeedResult:
+        coin = data.get("coin")
+        if coin not in self.coins:
+            return FeedResult()
+        ctx = data.get("ctx") or {}
+        fund = D_opt(ctx.get("funding"))
+        orc = D_opt(ctx.get("oraclePx"))
+        return FeedResult(funding=((coin, fund, "hl.activeAssetCtx.funding"),) if fund is not None else (),
+                          oracle=((coin, orc, "hl.activeAssetCtx.oraclePx"),) if orc is not None and orc > 0 else ())

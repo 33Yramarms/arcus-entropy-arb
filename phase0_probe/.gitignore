@@ -3,3 +3,13 @@ __pycache__/
 *.pyc
 .pytest_cache/
 *.egg-info/
+
+# Sprint 3A: bulky raw API/WS dumps and regenerable outputs stay local (see README "Sprint 3A")
+reports/raw/lighter_*
+reports/raw/three_venues_*
+reports/backtest_three_venues_cache.json
+reports/backtest_three_venues.json
+reports/three_venue_overlap.json
+reports/latency_*/samples.jsonl
+reports/latency_*/events.jsonl
+reports/latency_*/probe.log

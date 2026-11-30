@@ -1,0 +1,184 @@
+"""Independent three-layer pre-trade risk engine with hard veto.
+
+``RiskEngine.evaluate(intent, aggregator_state, portfolio_state) -> RiskDecision``: ALL rules are evaluated (no
+short-circuit) so a rejection lists every reason; ``approved`` is True only when the list is empty. The engine never
+trusts the evaluator: depth and venue health are re-checked against the aggregator state it is given.
+
+Reject codes (``RejectCode``):
+
+Venue layer (each leg of the intent):
+  VENUE_NOT_READY        leg health NOT_READY (no proven book)
+  VENUE_STALE            leg health STALE, or book age > ``max_staleness_ms`` (RiskLimits, independent of the feed)
+  VENUE_UNHEALTHY        leg health UNHEALTHY (disconnected / watchdog / forced)
+  VENUE_ERROR_STREAK     venue consecutive errors > ``max_consecutive_venue_errors``
+Pair layer:
+  SPEC_MISMATCH          registry structural / oracle-deviation mismatch for (symbol, pair)
+  NOTIONAL_LIMIT         intent notional > ``max_notional_per_trade_usd``
+  SLIPPAGE_LIMIT         expected slippage > ``max_expected_slippage_bps``
+  INSUFFICIENT_DEPTH     visible depth on a leg < ``depth_coverage`` × leg notional (re-walked on the state books)
+Global layer:
+  VENUE_POSITION_LIMIT   projected gross position on a venue > ``max_venue_position_usd``
+  GROSS_EXPOSURE_LIMIT   projected total gross exposure > ``max_gross_exposure_usd``
+  NET_EXPOSURE_LIMIT     projected |unhedged net| > ``max_unhedged_net_usd``
+  MAX_CONSECUTIVE_LOSSES consecutive losing round trips >= ``max_consecutive_losses``
+  KILL_SWITCH            global kill switch engaged (hard stop, checked first)
+Input sanity:
+  INVALID_INTENT         non-positive notional / stale intent timestamp in the future
+"""
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass, field
+from decimal import Decimal
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Mapping
+
+from trader_core.aggregator import AggregatorState
+from trader_core.dec import ZERO
+from trader_core.models import BookView, RiskDecision, TradeIntent, VenueHealth, VenueId
+from trader_core.registry import InstrumentRegistry
+
+
+class RejectCode(StrEnum):
+    KILL_SWITCH = "KILL_SWITCH"
+    INVALID_INTENT = "INVALID_INTENT"
+    VENUE_NOT_READY = "VENUE_NOT_READY"
+    VENUE_STALE = "VENUE_STALE"
+    VENUE_UNHEALTHY = "VENUE_UNHEALTHY"
+    VENUE_ERROR_STREAK = "VENUE_ERROR_STREAK"
+    SPEC_MISMATCH = "SPEC_MISMATCH"
+    NOTIONAL_LIMIT = "NOTIONAL_LIMIT"
+    SLIPPAGE_LIMIT = "SLIPPAGE_LIMIT"
+    INSUFFICIENT_DEPTH = "INSUFFICIENT_DEPTH"
+    VENUE_POSITION_LIMIT = "VENUE_POSITION_LIMIT"
+    GROSS_EXPOSURE_LIMIT = "GROSS_EXPOSURE_LIMIT"
+    NET_EXPOSURE_LIMIT = "NET_EXPOSURE_LIMIT"
+    MAX_CONSECUTIVE_LOSSES = "MAX_CONSECUTIVE_LOSSES"
+
+
+LAYER = {RejectCode.KILL_SWITCH: "global", RejectCode.INVALID_INTENT: "input",
+         RejectCode.VENUE_NOT_READY: "venue", RejectCode.VENUE_STALE: "venue", RejectCode.VENUE_UNHEALTHY: "venue",
+         RejectCode.VENUE_ERROR_STREAK: "venue", RejectCode.SPEC_MISMATCH: "pair", RejectCode.NOTIONAL_LIMIT: "pair",
+         RejectCode.SLIPPAGE_LIMIT: "pair", RejectCode.INSUFFICIENT_DEPTH: "pair",
+         RejectCode.VENUE_POSITION_LIMIT: "global", RejectCode.GROSS_EXPOSURE_LIMIT: "global",
+         RejectCode.NET_EXPOSURE_LIMIT: "global", RejectCode.MAX_CONSECUTIVE_LOSSES: "global"}
+
+
+@dataclass(frozen=True)
+class RiskLimits:
+    max_staleness_ms: int = 2_000
+    max_consecutive_venue_errors: int = 3
+    max_notional_per_trade_usd: Decimal = Decimal(1_000)
+    max_expected_slippage_bps: Decimal = Decimal(5)
+    depth_coverage: Decimal = Decimal(1)             # visible depth must cover this multiple of the leg notional
+    max_venue_position_usd: Decimal = Decimal(5_000)
+    max_gross_exposure_usd: Decimal = Decimal(10_000)
+    max_unhedged_net_usd: Decimal = Decimal(250)
+    max_consecutive_losses: int = 3
+
+
+@dataclass(frozen=True)
+class PortfolioState:
+    """Account-level exposure snapshot (USD notional). ``venue_gross_usd`` = Σ|position notional| per venue;
+    ``net_unhedged_usd`` = signed Σ over venues (long +, short −) — ideally ~0 for delta-neutral books."""
+    venue_gross_usd: Mapping[VenueId, Decimal] = field(default_factory=lambda: MappingProxyType({}))
+    net_unhedged_usd: Decimal = ZERO
+    consecutive_losses: int = 0
+
+
+class KillSwitch:
+    """Global hard stop. Thread-safe; engaging it is idempotent and keeps the first reason."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._engaged = False
+        self.reason = ""
+
+    def engage(self, reason: str) -> None:
+        with self._lock:
+            if not self._engaged:
+                self._engaged, self.reason = True, reason
+
+    def release(self) -> None:
+        with self._lock:
+            self._engaged, self.reason = False, ""
+
+    @property
+    def engaged(self) -> bool:
+        with self._lock:
+            return self._engaged
+
+
+class RiskEngine:
+    def __init__(self, limits: RiskLimits, registry: InstrumentRegistry, kill_switch: KillSwitch | None = None) -> None:
+        self.limits, self.registry = limits, registry
+        self.kill_switch = kill_switch or KillSwitch()
+
+    def evaluate(self, intent: TradeIntent, aggregator_state: AggregatorState,
+                 portfolio_state: PortfolioState) -> RiskDecision:
+        L, st, pf = self.limits, aggregator_state, portfolio_state
+        codes: list[RejectCode] = []
+        details: list[str] = []
+
+        def rej(code: RejectCode, why: str) -> None:
+            if code not in codes:
+                codes.append(code)
+            details.append(f"{code.value}: {why}")
+
+        # ---- global hard stop first
+        if self.kill_switch.engaged:
+            rej(RejectCode.KILL_SWITCH, self.kill_switch.reason or "engaged")
+        if intent.buy_notional_usd <= ZERO or intent.sell_notional_usd <= ZERO:
+            rej(RejectCode.INVALID_INTENT, "non-positive leg notional")
+        if intent.ts_ms > st.now_ms:
+            rej(RejectCode.INVALID_INTENT, f"intent ts {intent.ts_ms} after state ts {st.now_ms}")
+
+        # ---- venue layer
+        sym = intent.canonical_symbol
+        books: dict[VenueId, BookView | None] = {}
+        for v in (intent.buy_venue, intent.sell_venue):
+            h = st.leg_health(v, sym)
+            b = st.book(v, sym)
+            books[v] = b
+            if h is VenueHealth.UNHEALTHY:
+                rej(RejectCode.VENUE_UNHEALTHY, v.name)
+            elif h is VenueHealth.NOT_READY or b is None:
+                rej(RejectCode.VENUE_NOT_READY, v.name)
+            elif h is VenueHealth.STALE or b.age_ms(st.now_ms) > L.max_staleness_ms:
+                rej(RejectCode.VENUE_STALE, f"{v.name} age {b.age_ms(st.now_ms)} ms > {L.max_staleness_ms} ms")
+            errs = st.consecutive_errors.get(v, 0)
+            if errs > L.max_consecutive_venue_errors:
+                rej(RejectCode.VENUE_ERROR_STREAK, f"{v.name} {errs} > {L.max_consecutive_venue_errors}")
+
+        # ---- pair layer
+        why = self.registry.spec_mismatch_reason(sym, intent.pair)
+        if why is not None:
+            rej(RejectCode.SPEC_MISMATCH, why)
+        if intent.notional_usd > L.max_notional_per_trade_usd:
+            rej(RejectCode.NOTIONAL_LIMIT, f"{intent.notional_usd} > {L.max_notional_per_trade_usd}")
+        if intent.expected_slippage_bps > L.max_expected_slippage_bps:
+            rej(RejectCode.SLIPPAGE_LIMIT, f"{intent.expected_slippage_bps} > {L.max_expected_slippage_bps} bps")
+        for v, side, need in ((intent.buy_venue, "ask", intent.buy_notional_usd),
+                              (intent.sell_venue, "bid", intent.sell_notional_usd)):
+            b = books[v]
+            if b is not None and b.depth_usd(side) < need * L.depth_coverage:
+                rej(RejectCode.INSUFFICIENT_DEPTH, f"{v.name} {side} depth {b.depth_usd(side)} < "
+                                                   f"{need * L.depth_coverage}")
+
+        # ---- global layer (projected after the intent fills on both legs)
+        for v, add in ((intent.buy_venue, intent.buy_notional_usd), (intent.sell_venue, intent.sell_notional_usd)):
+            after = pf.venue_gross_usd.get(v, ZERO) + add
+            if after > L.max_venue_position_usd:
+                rej(RejectCode.VENUE_POSITION_LIMIT, f"{v.name} {after} > {L.max_venue_position_usd}")
+        gross_after = sum(pf.venue_gross_usd.values(), ZERO) + intent.buy_notional_usd + intent.sell_notional_usd
+        if gross_after > L.max_gross_exposure_usd:
+            rej(RejectCode.GROSS_EXPOSURE_LIMIT, f"{gross_after} > {L.max_gross_exposure_usd}")
+        net_after = pf.net_unhedged_usd + intent.buy_notional_usd - intent.sell_notional_usd
+        if abs(net_after) > L.max_unhedged_net_usd:
+            rej(RejectCode.NET_EXPOSURE_LIMIT, f"|{net_after}| > {L.max_unhedged_net_usd}")
+        if pf.consecutive_losses >= L.max_consecutive_losses:
+            rej(RejectCode.MAX_CONSECUTIVE_LOSSES, f"{pf.consecutive_losses} >= {L.max_consecutive_losses}")
+
+        return RiskDecision(intent_id=intent.intent_id, approved=not codes,
+                            reject_reasons=tuple(c.value for c in codes), ts_ms=st.now_ms, details=tuple(details))

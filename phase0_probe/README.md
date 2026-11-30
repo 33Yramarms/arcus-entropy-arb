@@ -258,3 +258,25 @@ uv run python scripts/backtest_dynamic_funding.py --from-pr16-report reports/rwa
 * Monday 7-symbol run: same command as above on `main`, with
   `--pair NVDA=io:NVDA --pair SNDK=io:SNDK --pair DRAM=io:DRAM --pair MU=io:MU --pair NBIS=io:NBIS
   --pair CRCL=io:CRCL --pair INTC=io:INTC` (7 HL + 8 Arcus sockets) and a new `OUT` directory / dates.
+
+## Sprint 3A — Arcus × Entropy × Lighter (read-only probe)
+
+New, independent modules (the two-venue code paths, CLI flags and SQLite schema are unchanged):
+
+* `src/phase0_probe/lighter.py` — public REST (`orderBookDetails`, `fundings`) parsing, fee tiers, unit conversions.
+* `src/phase0_probe/lighter_book.py` / `lighter_feed.py` — local book with the official `begin_nonce == previous nonce`
+  continuity rule, per-market unsubscribe/subscribe resync, native WS ping frames only, backoff reconnect.
+* `src/phase0_probe/supervisor.py` — per-venue task supervisor (single-venue fault isolation).
+* `src/phase0_probe/three_venues.py`, `three_venue_backtest.py` — overlap alignment and the PR #1.7 walk-forward engine
+  generalised to any venue pair.
+* `scripts/discover_three_venues.py` → `reports/three_venue_overlap.{md,json}`
+* `scripts/backtest_three_venues_funding.py [--from-cache]` → `reports/backtest_three_venues.{md,json}`
+* `scripts/probe_three_venues_latency.py --duration-s 600` → its own output directory (JSONL + summary, no SQLite schema change).
+
+Field verification and every discrepancy vs. the brief: `reports/lighter_field_verification.md`.
+
+Repo hygiene: raw API/WS dumps (`reports/raw/lighter_*`, `reports/raw/three_venues_*`), the 30-day funding cache
+(`reports/backtest_three_venues_cache.json`) and the full JSON outputs (`reports/backtest_three_venues.json`,
+`reports/three_venue_overlap.json`) are `.gitignore`d; rerun the scripts to regenerate them (`--from-cache` without a
+cache exits 2 with a message). Tests use only the trimmed fixture `tests/fixtures/lighter_ws_sample_trimmed.jsonl`
+and `docs_snapshot/lighter/`.

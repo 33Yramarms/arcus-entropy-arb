@@ -7,10 +7,17 @@ These feed ``EvaluatorConfig.network_latency_ms`` and therefore the evaluator la
 
     latency_penalty = latency_bps_per_ms × Σ over the 4 taker trades (speed bump + network ms)
 
-e.g. Arcus↔Lighter Standard = 0.01 × (2×17 + 2×(300+153)) = 9.40 bps, Premium = 0.01 × (2×17 + 2×(140+153))
-= 6.20 bps; HL↔Lighter Standard 17.46 / Premium 14.26 bps; Arcus↔HL 8.74 bps.
-``latency_bps_per_ms`` (0.01), slippage (0.5 bps / trade) and the risk limits are still PLACEHOLDERS until RTH
-adverse-selection data exists [待标定]. The preset's risk limits are fail-closed on stablecoin peg data.
+Sprint 5B calibration (Tokyo green-poke-1, 30 min mid-RTH, user t36u): ``latency_bps_per_ms = 0.0025``
+(was the 0.01 placeholder). At 0.01 the latency term inverted Standard maker vs Premium ranking; at 0.005
+the model sat on the Arcus-maker / Lighter-maker boundary (2.265 vs 2.25 bps). 0.0025 makes
+``modes=all`` prefer **Arcus Maker + Lighter Standard Taker** (MAKER_A_TAKER_B on the Arcus–Lighter pair):
+maker-path latency = 0.0025 × 2 × (17 + 300 + 153) = 2.35 bps.
+
+        latency_penalty = latency_bps_per_ms × Σ relevant taker legs (speed bump + network ms)
+
+Slippage (0.5 bps / trade) and maker adverse-selection remain placeholders [待标定]. Risk limits are
+fail-closed on peg data; low-wear sessions also get ``max_single_round_trip_wear_bps=15`` and
+``max_daily_wear_budget_usd=50``.
 """
 from __future__ import annotations
 
@@ -52,7 +59,7 @@ class DeploymentPreset:
 def green_poke_1(lighter_tier: str = "standard") -> DeploymentPreset:
     if lighter_tier not in LIGHTER_TIERS:
         raise SpecError(f"unknown Lighter tier {lighter_tier!r}")
-    ev = EvaluatorConfig(network_latency_ms=GREEN_POKE_1_NETWORK_MS)
+    ev = EvaluatorConfig(network_latency_ms=GREEN_POKE_1_NETWORK_MS, latency_bps_per_ms=Decimal("0.0025"))
     risk = RiskLimits(max_stablecoin_depeg_bps=Decimal(30), max_peg_age_ms=300_000, require_peg_data=True)
     runtime = MappingProxyType({v: VenueRuntimeConfig() for v in VenueId})
     return DeploymentPreset(name=f"green-poke-1/{lighter_tier}", node="green-poke-1 (Tokyo)", lighter_tier=lighter_tier,

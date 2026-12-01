@@ -8,3 +8,8 @@ reports/*/raw/
 reports/**/*.sqlite
 reports/**/*.sqlite-wal
 reports/**/*.sqlite-shm
+
+# Sprint 5B: credentials must never be committed (placeholders live in .env.example only)
+.env
+.env.*
+!.env.example

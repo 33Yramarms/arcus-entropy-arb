@@ -88,6 +88,11 @@ class CoordinatorConfig:
     max_close_rounds: int = 3
     lighter_expiry_ahead_ms: int = 600_000
     arcus_gtt_ahead_ms: int = ARCUS_MIN_GTT_AHEAD_MS + 86_400_000
+    close_mode: str = "dual_taker"   # "dual_taker" | "maker_first" (Arcus POST_ONLY, timeout -> taker + Lighter hedge)
+
+    def __post_init__(self) -> None:
+        if self.close_mode not in ("dual_taker", "maker_first"):
+            raise ValueError("close_mode must be 'dual_taker' or 'maker_first'")
 
 
 @dataclass
@@ -111,6 +116,8 @@ class _Group:
     theoretical_net_bps: Decimal = ZERO
     attempts: int = 0
     close_rounds: int = 0
+    close_phase: str = ""          # maker_first: "" | "maker" | "taker_fallback"
+    close_deadline_ms: int = 0
     notes: list[str] = field(default_factory=list)
     dust: Decimal = ZERO
 
@@ -163,11 +170,15 @@ class PairCoordinator:
             g.status = status
             self._persist(g)
             if status in (GroupStatus.CLOSED, GroupStatus.FLATTENED):
-                # Sprint 5A: the loss streak lives in the RiskEngine and is judged on NET PnL after explicit fees
+                # Sprint 5A/5B: the loss streak / wear budget lives in the RiskEngine (NET PnL after fees)
                 gross, fees = self.group_pnl_breakdown(g)
-                streak = self.risk.record_round_trip(RoundTripResult(g.group_id, gross, fees))
+                legs = [o for o in self._orders(g) if o.request.role is not LegRole.CLOSE]
+                notional = sum((o.filled_notional for o in legs), ZERO) / TWO
+                rt = RoundTripResult(g.group_id, gross, fees, entry_notional_usd=notional)
+                streak = self.risk.record_round_trip(rt, now_ms=self.clock.now_ms())
                 self.consecutive_losses = streak
-                self._log(g, "round_trip", f"gross={gross} fees={fees} net={gross - fees} loss_streak={streak}")
+                self._log(g, "round_trip", f"gross={gross} fees={fees} net={gross - fees} "
+                                           f"wear_bps={rt.wear_bps} loss_streak={streak}")
 
     def group_pnl_breakdown(self, g: _Group) -> tuple[Decimal, Decimal]:
         """(gross price PnL, explicit fees) of a group, USD: gross = Σ sell notional − Σ buy notional."""
@@ -406,13 +417,63 @@ class PairCoordinator:
         self._close_round(g, self.state_fn())
         return True
 
+    def _close_uses_maker_first(self, g: _Group) -> bool:
+        return self.config.close_mode == "maker_first" and VenueId.ARCUS in (g.buy_venue, g.sell_venue)
+
     def _close_round(self, g: _Group, state: AggregatorState) -> None:
         g.close_rounds += 1
+        if self._close_uses_maker_first(g) and g.close_phase != "taker_fallback":
+            self._close_round_maker_first(g, state)
+            return
         for v in (g.buy_venue, g.sell_venue):
             pos = self._close_exposure(g, v)
             if pos != ZERO:
                 self._reduce(g, LegRole.CLOSE, v, abs(pos), self.config.taker_limit_slippage_bps, state,
                              reduce_only=True)
+
+    def _close_round_maker_first(self, g: _Group, state: AggregatorState) -> None:
+        """Post a reduce-only POST_ONLY close on Arcus; Lighter is hedged synchronously off confirmed fills."""
+        pos = self._close_exposure(g, VenueId.ARCUS)
+        if pos == ZERO:
+            # only the other venue still has residual — taker it
+            other = g.pair.other(VenueId.ARCUS)
+            opos = self._close_exposure(g, other)
+            if opos != ZERO:
+                self._reduce(g, LegRole.CLOSE, other, abs(opos), self.config.taker_limit_slippage_bps, state,
+                             reduce_only=True)
+            return
+        side = Side.SELL if pos > ZERO else Side.BUY
+        book = state.book(VenueId.ARCUS, g.symbol)
+        if book is None or book.best_bid is None or book.best_ask is None:
+            # cannot post a maker — fall back immediately
+            g.close_phase = "taker_fallback"
+            self._close_round(g, state)
+            return
+        px = book.best_bid if side is Side.SELL else book.best_ask
+        q = self._qty(VenueId.ARCUS, g.symbol, abs(pos))
+        if q <= ZERO:
+            g.dust = abs(pos)
+            return
+        delta = Decimal(side.sign) * q
+        dec = self.risk.evaluate_risk_reducing(f"{g.group_id}:CLOSE_MAKER:{len(self._orders(g))}",
+                                               venue=VenueId.ARCUS, symbol=g.symbol, exposure_before=pos,
+                                               delta=delta, aggregator_state=state)
+        if not dec.approved:
+            self._log(g, "close_maker_refused", ",".join(dec.reject_reasons))
+            g.close_phase = "taker_fallback"
+            self._close_round(g, state)
+            return
+        g.attempts += 1
+        o = self._place(g, role=LegRole.CLOSE, leg=len(self._orders(g)), venue=VenueId.ARCUS, side=side,
+                        qty=q, price=px, tif=TimeInForce.POST_ONLY, decision=dec, reduce_only=True,
+                        expected_px=px)
+        if o is None:
+            g.close_phase = "taker_fallback"
+            self._close_round(g, state)
+            return
+        g.close_phase = "maker"
+        g.close_deadline_ms = self.clock.now_ms() + self.config.maker_timeout_ms
+        self._log(g, "close_maker", f"Arcus {side.value} {q} @ {px}")
 
     # ------------------------------------------------------------------ main loop step
     def step(self) -> None:
@@ -568,7 +629,18 @@ class PairCoordinator:
         if o is None:
             self._hedge_failure(g, "repair refused", state)
 
+    def _close_residual(self, g: _Group) -> Decimal:
+        """Signed residual = Σ confirmed venue positions (target 0 when flat / delta-neutral)."""
+        return self.confirmed_position(g, g.buy_venue) + self.confirmed_position(g, g.sell_venue)
+
+    def _inflight_close(self, g: _Group, venue: VenueId) -> Decimal:
+        return sum((Decimal(o.request.side.sign) * o.open_qty for o in self._orders(g)
+                    if o.venue is venue and o.request.role is LegRole.CLOSE and not o.terminal), ZERO)
+
     def _drive_close(self, g: _Group, state: AggregatorState, orders: tuple[OrderSnapshot, ...]) -> None:
+        if self._close_uses_maker_first(g) and g.close_phase == "maker":
+            self._drive_close_maker_first(g, state, orders)
+            return
         if any(not o.terminal for o in orders):
             return
         pa, pb = self.confirmed_position(g, g.buy_venue), self.confirmed_position(g, g.sell_venue)
@@ -580,6 +652,43 @@ class PairCoordinator:
             self._set(g, GroupStatus.EMERGENCY, f"close incomplete after {g.close_rounds} rounds")
             self._flatten(g, state)
             return
+        self._close_round(g, state)
+
+    def _drive_close_maker_first(self, g: _Group, state: AggregatorState, orders: tuple[OrderSnapshot, ...]) -> None:
+        """Hedge Lighter off confirmed Arcus close fills (never over-hedge); timeout -> taker fallback."""
+        now = self.clock.now_ms()
+        makers = [o for o in orders if o.request.role is LegRole.CLOSE and o.venue is VenueId.ARCUS
+                  and o.request.tif is TimeInForce.POST_ONLY and not o.terminal]
+        for o in makers:
+            if now >= g.close_deadline_ms:
+                self.oms.request_cancel(o.client_order_id, "maker timeout")
+        # residual after confirmed fills: close the other venue (Lighter, or HL) by the same amount
+        other = g.pair.other(VenueId.ARCUS)
+        residual = self.confirmed_position(g, VenueId.ARCUS) + self.confirmed_position(g, other)
+        residual += self._inflight_close(g, other)
+        if residual != ZERO:
+            qty = self._qty(other, g.symbol, abs(residual))
+            if qty > ZERO:
+                # exposure_before for risk-reducing is the other venue's position
+                o = self._reduce(g, LegRole.CLOSE, other, qty, self.config.taker_limit_slippage_bps, state,
+                                 reduce_only=True)
+                if o is None and state.leg_health(other, g.symbol) is VenueHealth.UNHEALTHY:
+                    self._log(g, "close_hedge_unavailable", other.name)
+        # once every live order is done, either finish, fallback, or start another maker round
+        if any(not o.terminal for o in self._orders(g)):
+            return
+        pa, pb = self.confirmed_position(g, g.buy_venue), self.confirmed_position(g, g.sell_venue)
+        if pa == ZERO and pb == ZERO:
+            self._set(g, GroupStatus.CLOSED, "flat")
+            return
+        # maker timed out or was canceled with remainder — taker the rest (and the matching other-venue size)
+        if g.close_rounds >= self.config.max_close_rounds:
+            self.risk.pause_pair(g.pair, f"{g.group_id}: close incomplete", symbol=g.symbol)
+            self._set(g, GroupStatus.EMERGENCY, f"close incomplete after {g.close_rounds} rounds")
+            self._flatten(g, state)
+            return
+        self._log(g, "close_taker_fallback", "Arcus maker done with residual; IOC remainder")
+        g.close_phase = "taker_fallback"
         self._close_round(g, state)
 
     # ------------------------------------------------------------------ recovery

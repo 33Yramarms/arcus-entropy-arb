@@ -62,6 +62,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from trader_core.aggregator import AggregatorState
+from trader_core.clock import utc_yyyymmdd
 from trader_core.dec import BPS, ONE, TWO, ZERO
 from trader_core.models import BookView, Pair, RiskDecision, TradeIntent, VenueHealth, VenueId
 from trader_core.registry import VENUE_COLLATERAL, InstrumentRegistry
@@ -86,6 +87,8 @@ class RejectCode(StrEnum):
     PAIR_PAUSED = "PAIR_PAUSED"
     NOT_RISK_REDUCING = "NOT_RISK_REDUCING"
     VENUE_OPENS_BLOCKED = "VENUE_OPENS_BLOCKED"
+    MAX_SINGLE_ROUND_TRIP_WEAR = "MAX_SINGLE_ROUND_TRIP_WEAR"   # low-wear only
+    MAX_DAILY_WEAR_BUDGET = "MAX_DAILY_WEAR_BUDGET"             # low-wear only
 
 
 LAYER = {RejectCode.KILL_SWITCH: "global", RejectCode.INVALID_INTENT: "input",
@@ -95,7 +98,8 @@ LAYER = {RejectCode.KILL_SWITCH: "global", RejectCode.INVALID_INTENT: "input",
          RejectCode.VENUE_POSITION_LIMIT: "global", RejectCode.GROSS_EXPOSURE_LIMIT: "global",
          RejectCode.NET_EXPOSURE_LIMIT: "global", RejectCode.MAX_CONSECUTIVE_LOSSES: "global",
          RejectCode.STABLECOIN_DEPEG: "global", RejectCode.PAIR_PAUSED: "pair",
-         RejectCode.NOT_RISK_REDUCING: "order", RejectCode.VENUE_OPENS_BLOCKED: "venue"}
+         RejectCode.NOT_RISK_REDUCING: "order", RejectCode.VENUE_OPENS_BLOCKED: "venue",
+         RejectCode.MAX_SINGLE_ROUND_TRIP_WEAR: "global", RejectCode.MAX_DAILY_WEAR_BUDGET: "global"}
 
 
 @dataclass(frozen=True)
@@ -112,6 +116,8 @@ class RiskLimits:
     max_stablecoin_depeg_bps: Decimal = Decimal(50)  # |price − 1 USD| per stablecoin and |USDG − USDC| relative, bps
     max_peg_age_ms: int = 300_000                    # older peg snapshot = missing
     require_peg_data: bool = False                   # True = fail closed (green-poke-1 preset); False = backward compat
+    max_single_round_trip_wear_bps: Decimal = Decimal(15)   # low-wear: one trip above this latches a breaker
+    max_daily_wear_budget_usd: Decimal = Decimal(50)        # low-wear: cumulative -min(net,0) per UTC day
 
 
 @dataclass(frozen=True)
@@ -154,12 +160,15 @@ class RoundTripResult:
     group_id: str
     gross_pnl_usd: Decimal
     explicit_fees_usd: Decimal
+    entry_notional_usd: Decimal = ZERO   # Σ open-leg filled notional / 2 (for wear bps)
 
     def __post_init__(self) -> None:
-        for name in ("gross_pnl_usd", "explicit_fees_usd"):
+        for name in ("gross_pnl_usd", "explicit_fees_usd", "entry_notional_usd"):
             v = getattr(self, name)
             if not isinstance(v, Decimal) or not v.is_finite():
                 raise TypeError(f"RoundTripResult.{name} must be a finite Decimal")
+        if self.entry_notional_usd < ZERO:
+            raise TypeError("RoundTripResult.entry_notional_usd must be >= 0")
 
     @property
     def net_pnl_usd(self) -> Decimal:
@@ -169,6 +178,17 @@ class RoundTripResult:
     def is_loss(self) -> bool:
         """Loss = NET realised PnL after explicit fees < 0 (never judged on gross)."""
         return self.net_pnl_usd < ZERO
+
+    @property
+    def wear_usd(self) -> Decimal:
+        """Positive realised cost of the trip (0 if net >= 0)."""
+        return -self.net_pnl_usd if self.net_pnl_usd < ZERO else ZERO
+
+    @property
+    def wear_bps(self) -> Decimal | None:
+        if self.entry_notional_usd <= ZERO:
+            return None
+        return self.wear_usd / self.entry_notional_usd * BPS
 
 
 class KillSwitch:
@@ -202,13 +222,52 @@ class RiskEngine:
         self._venue_blocks: dict[VenueId, str] = {}
         self._loss_streak = 0
         self.round_trips: list[RoundTripResult] = []
+        # Sprint 5B: policy switches which breakers apply. Default "arbitrage" keeps 5A consecutive-loss
+        # tests unchanged; DecisionLoop sets "low-wear" for the calibrated hedge sessions.
+        self.policy: str = "arbitrage"
+        self._wear_day: str = ""
+        self._daily_wear_usd = ZERO
+        self._single_wear_tripped = False
+        self._single_wear_reason = ""
 
     # ---- Sprint 5A: net-of-fees loss streak
-    def record_round_trip(self, result: RoundTripResult) -> int:
-        """Record a finished round trip; returns the consecutive-loss streak (judged on NET PnL after fees)."""
+    def record_round_trip(self, result: RoundTripResult, *, now_ms: int | None = None) -> int:
+        """Record a finished round trip; returns the consecutive-loss streak (judged on NET PnL after fees).
+
+        In ``low-wear`` policy the streak is still updated (for the audit trail) but is NOT a pre-trade
+        breaker; instead a single trip whose wear bps exceeds ``max_single_round_trip_wear_bps`` latches
+        :attr:`RejectCode.MAX_SINGLE_ROUND_TRIP_WEAR`, and realised wear (``-min(net, 0)``) accumulates
+        toward ``max_daily_wear_budget_usd`` for the UTC day of ``now_ms`` (or the trip is dated later
+        by :meth:`evaluate`).
+        """
         self.round_trips.append(result)
         self._loss_streak = self._loss_streak + 1 if result.is_loss else 0
+        if now_ms is not None:
+            self._roll_wear_day(now_ms)
+        if result.wear_usd > ZERO:
+            self._daily_wear_usd += result.wear_usd
+        bps = result.wear_bps
+        cap = self.limits.max_single_round_trip_wear_bps
+        if bps is not None and bps > cap and not self._single_wear_tripped:
+            self._single_wear_tripped = True
+            self._single_wear_reason = (f"round trip {result.group_id} wear {bps:.2f} bps > "
+                                        f"{cap} bps (net {result.net_pnl_usd} on {result.entry_notional_usd})")
         return self._loss_streak
+
+    def _roll_wear_day(self, now_ms: int) -> None:
+        day = utc_yyyymmdd(now_ms)
+        if day != self._wear_day:
+            self._wear_day, self._daily_wear_usd = day, ZERO
+
+    @property
+    def daily_wear_usd(self) -> Decimal:
+        return self._daily_wear_usd
+
+    def reset_wear_breakers(self) -> None:
+        self._single_wear_tripped = False
+        self._single_wear_reason = ""
+        self._daily_wear_usd = ZERO
+        self._wear_day = ""
 
     @property
     def consecutive_losses(self) -> int:
@@ -341,9 +400,18 @@ class RiskEngine:
         net_after = pf.net_unhedged_usd + intent.buy_notional_usd - intent.sell_notional_usd
         if abs(net_after) > L.max_unhedged_net_usd:
             rej(RejectCode.NET_EXPOSURE_LIMIT, f"|{net_after}| > {L.max_unhedged_net_usd}")
-        streak = max(pf.consecutive_losses, self._loss_streak)
-        if streak >= L.max_consecutive_losses:
-            rej(RejectCode.MAX_CONSECUTIVE_LOSSES, f"{streak} net-of-fee losses >= {L.max_consecutive_losses}")
+        if self.policy == "arbitrage":
+            streak = max(pf.consecutive_losses, self._loss_streak)
+            if streak >= L.max_consecutive_losses:
+                rej(RejectCode.MAX_CONSECUTIVE_LOSSES, f"{streak} net-of-fee losses >= {L.max_consecutive_losses}")
+        elif self.policy == "low-wear" and intent.opens_position:
+            self._roll_wear_day(st.now_ms)
+            if self._single_wear_tripped:
+                rej(RejectCode.MAX_SINGLE_ROUND_TRIP_WEAR, self._single_wear_reason)
+            if self._daily_wear_usd >= L.max_daily_wear_budget_usd:
+                rej(RejectCode.MAX_DAILY_WEAR_BUDGET,
+                    f"daily wear {self._daily_wear_usd} USD >= {L.max_daily_wear_budget_usd} USD "
+                    f"(UTC day {self._wear_day})")
         self._check_depeg(intent, st.now_ms, peg_state, rej)
 
         return RiskDecision(intent_id=intent.intent_id, approved=not codes,

@@ -1,0 +1,315 @@
+"""Hyperliquid Testnet execution adapter (Sprint 5B). EIP-712 agent-wallet L1 signing (eth-account + msgpack).
+
+Hosts (official SDK / gitbook, verified 2026-12-02): REST ``https://api.hyperliquid-testnet.xyz``,
+WS ``wss://api.hyperliquid-testnet.xyz/ws``. Mainnet ``api.hyperliquid.xyz`` is hard-denied.
+
+L1 actions are signed as recommended by official signing.md: msgpack the action (field order matters),
+append the nonce, hash, then EIP-712 ``Agent`` with domain Exchange / version 1 / chainId 1337 /
+zero verifying contract. Testnet phantom-agent source is ``"b"`` (mainnet would be ``"a"`` — never used
+here; EnvironmentGuard refuses mainnet). Price/size strings go through the Sprint 4A 5-significant-figure
+formatter (:mod:`trader_core.hl_format`).
+
+``dry_run=True`` signs locally and never opens a socket.
+"""
+from __future__ import annotations
+
+import json
+from decimal import Decimal
+from typing import Any, Mapping
+
+import msgpack
+from eth_account import Account
+from eth_account.messages import encode_typed_data
+from eth_utils import keccak, to_hex
+
+from trader_core.clock import Clock
+from trader_core.dec import ZERO
+from trader_core.exec_base import (BusinessRejectError, DeadManAck, EnvironmentGuard, ExecutionError,
+                                   QueryResult, VenueBalance, VenuePosition, make_error)
+from trader_core.hl_format import conservative_price_rounding, format_price, format_size, to_wire
+from trader_core.models import Side, VenueId
+from trader_core.oms import EventKind, ExchangeEvent, FillReport, OrderSnapshot, OrderStatus, TimeInForce, VenueOrderState
+
+TESTNET_REST = "https://api.hyperliquid-testnet.xyz"
+TESTNET_WS = "wss://api.hyperliquid-testnet.xyz/ws"
+REQUEST_TIMEOUT_S = 10
+TIF_WIRE = {TimeInForce.GTT: "Gtc", TimeInForce.IOC: "Ioc", TimeInForce.POST_ONLY: "Alo"}
+ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
+
+
+def action_hash(action: Mapping[str, Any], nonce: int, vault_address: str | None = None,
+                expires_after: int | None = None) -> bytes:
+    """Official L1 action hash: msgpack(action) + nonce (8-byte big-endian) + vault flag + optional expiresAfter."""
+    data = msgpack.packb(action, use_bin_type=True)
+    data += int(nonce).to_bytes(8, "big")
+    if vault_address is None:
+        data += b"\x00"
+    else:
+        data += b"\x01" + bytes.fromhex(vault_address.lower().removeprefix("0x"))
+    if expires_after is not None:
+        data += b"\x00" + int(expires_after).to_bytes(8, "big")
+    return keccak(data)
+
+
+def sign_l1_action(secret_hex: str, action: Mapping[str, Any], nonce: int, *,
+                   is_mainnet: bool = False, vault_address: str | None = None,
+                   expires_after: int | None = None) -> dict[str, Any]:
+    """EIP-712 L1 signature. ``is_mainnet`` must be False on this adapter (testnet source ``b``)."""
+    if is_mainnet:
+        raise BusinessRejectError(VenueId.HYPERLIQUID, "mainnet L1 signing is refused")
+    digest = action_hash(action, nonce, vault_address, expires_after)
+    typed = {
+        "types": {
+            "EIP712Domain": [
+                {"name": "name", "type": "string"},
+                {"name": "version", "type": "string"},
+                {"name": "chainId", "type": "uint256"},
+                {"name": "verifyingContract", "type": "address"},
+            ],
+            "Agent": [
+                {"name": "source", "type": "string"},
+                {"name": "connectionId", "type": "bytes32"},
+            ],
+        },
+        "primaryType": "Agent",
+        "domain": {"name": "Exchange", "version": "1", "chainId": 1337, "verifyingContract": ZERO_ADDRESS},
+        "message": {"source": "b", "connectionId": digest},
+    }
+    encoded = encode_typed_data(full_message=typed)
+    signed = Account.from_key(secret_hex).sign_message(encoded)
+    return {"r": to_hex(signed.r), "s": to_hex(signed.s), "v": int(signed.v)}
+
+
+class HyperliquidExecution:
+    venue = VenueId.HYPERLIQUID
+    environment = "testnet"
+
+    def __init__(self, guard: EnvironmentGuard, clock: Clock, *, secret_hex: str, account_address: str,
+                 asset_index: Mapping[str, int] | None = None, rest_url: str = TESTNET_REST,
+                 ws_url: str = TESTNET_WS, dry_run: bool = False,
+                 request_timeout_s: int = REQUEST_TIMEOUT_S, sz_decimals: Mapping[str, int] | None = None) -> None:
+        guard.check_endpoint(self.venue, rest_url)
+        guard.check_endpoint(self.venue, ws_url)
+        self.guard, self.clock = guard, clock
+        self.rest_url, self.ws_url = rest_url.rstrip("/"), ws_url
+        self.dry_run = dry_run
+        self.request_timeout_s = request_timeout_s
+        self.account = account_address.lower()
+        self._sk = secret_hex if secret_hex.startswith("0x") else "0x" + secret_hex
+        # recover the agent address for tests (never logged)
+        self.agent_address = Account.from_key(self._sk).address.lower()
+        self.asset_index = dict(asset_index or {})
+        self.sz_decimals = dict(sz_decimals or {})
+        self._session: Any = None
+        self._events: list[ExchangeEvent] = []
+        self.signed: list[dict[str, Any]] = []
+
+    def __repr__(self) -> str:
+        return f"HyperliquidExecution(dry_run={self.dry_run}, rest={self.rest_url!r})"
+
+    def _asset(self, order: OrderSnapshot) -> int:
+        key = order.request.native_symbol or order.request.canonical_symbol
+        if key not in self.asset_index:
+            raise BusinessRejectError(self.venue, f"no Hyperliquid asset index for {key} (pass asset_index)")
+        return self.asset_index[key]
+
+    def _szd(self, order: OrderSnapshot) -> int:
+        key = order.request.native_symbol or order.request.canonical_symbol
+        return int(self.sz_decimals.get(key, 0))
+
+    def order_action(self, order: OrderSnapshot) -> dict[str, Any]:
+        if order.request.tif is TimeInForce.FOK:
+            raise BusinessRejectError(self.venue, "Hyperliquid has no FOK time-in-force")
+        tif = TIF_WIRE[order.request.tif]
+        szd = self._szd(order)
+        px = to_wire(format_price(order.request.price, szd,
+                                 rounding=conservative_price_rounding(order.request.side is Side.BUY)))
+        sz = to_wire(format_size(order.request.qty, szd))
+        wire_order: dict[str, Any] = {
+            "a": self._asset(order),
+            "b": order.request.side is Side.BUY,
+            "p": px,
+            "s": sz,
+            "r": bool(order.request.reduce_only),
+            "t": {"limit": {"tif": tif}},
+            "c": order.client_order_id if order.client_order_id.startswith("0x") else None,
+        }
+        if wire_order["c"] is None:
+            wire_order.pop("c")
+        return {"type": "order", "orders": [wire_order], "grouping": "na"}
+
+    def cancel_action(self, order: OrderSnapshot) -> dict[str, Any]:
+        return {"type": "cancelByCloid",
+                "cancels": [{"asset": self._asset(order), "cloid": order.client_order_id}]}
+
+    def schedule_cancel_action(self, deadline_ms: int | None) -> dict[str, Any]:
+        action: dict[str, Any] = {"type": "scheduleCancel"}
+        if deadline_ms is not None:
+            action["time"] = int(deadline_ms)
+        return action
+
+    def sign_action(self, action: Mapping[str, Any], nonce: int | None = None) -> dict[str, Any]:
+        n = self.clock.now_ms() if nonce is None else nonce
+        sig = sign_l1_action(self._sk, action, n, is_mainnet=False)
+        envelope = {"action": dict(action), "nonce": n, "signature": sig}
+        self.signed.append({"action": dict(action), "nonce": n, "recovered": self.agent_address})
+        return envelope
+
+    async def _post(self, path: str, body: Mapping[str, Any]) -> Any:
+        if self.dry_run:
+            raise RuntimeError("dry-run: Hyperliquid network disabled")
+        url = self.rest_url + path
+        self.guard.check_endpoint(self.venue, self.rest_url)
+        try:
+            import aiohttp
+            if self._session is None:
+                self._session = aiohttp.ClientSession()
+            async with self._session.post(url, json=dict(body),
+                                          timeout=aiohttp.ClientTimeout(total=self.request_timeout_s)) as resp:
+                text = await resp.text()
+                if resp.status >= 400:
+                    raise make_error(self.venue, text[:300], http_status=resp.status)
+                try:
+                    return json.loads(text) if text else {}
+                except json.JSONDecodeError:
+                    return {"raw": text}
+        except ExecutionError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise make_error(self.venue, f"{type(exc).__name__}: {exc}", exc=exc) from exc
+
+    async def submit_order(self, order: OrderSnapshot) -> None:
+        env = self.sign_action(self.order_action(order))
+        if self.dry_run:
+            return
+        await self._post("/exchange", env)
+
+    async def cancel_order(self, order: OrderSnapshot) -> None:
+        env = self.sign_action(self.cancel_action(order))
+        if self.dry_run:
+            return
+        await self._post("/exchange", env)
+
+    async def query_order(self, client_order_id: str) -> QueryResult:
+        if self.dry_run:
+            return QueryResult(found=None)
+        data = await self._post("/info", {"type": "orderStatus", "user": self.account, "oid": client_order_id})
+        # official orderStatus body shape varies; we only map documented status strings when present
+        found = None
+        if isinstance(data, dict) and data.get("status") not in (None, "unknown", "error"):
+            od = data.get("order", data)
+            if isinstance(od, dict):
+                st = str(od.get("status") or data.get("status") or "")
+                mapped = {"open": OrderStatus.ACKED, "filled": OrderStatus.FILLED, "canceled": OrderStatus.CANCELED,
+                          "cancelled": OrderStatus.CANCELED, "rejected": OrderStatus.REJECTED,
+                          "triggered": OrderStatus.ACKED}.get(st.lower(), OrderStatus.ACKED)
+                filled = Decimal(str(od["sz"])) - Decimal(str(od["sz"]))  # placeholder overwritten below
+                try:
+                    orig = Decimal(str(od["origSz"])) if "origSz" in od else None
+                    rest = Decimal(str(od["sz"])) if "sz" in od else ZERO
+                    filled = (orig - rest) if orig is not None else ZERO
+                except Exception:  # noqa: BLE001
+                    filled = ZERO
+                found = VenueOrderState(client_order_id, mapped, filled, (),
+                                        exchange_order_id=str(od.get("oid") or ""))
+        return QueryResult(found=found)
+
+    async def poll_events(self, now_ms: int) -> list[ExchangeEvent]:
+        ev, self._events = self._events, []
+        return ev
+
+    def ingest_ws_frame(self, frame: Mapping[str, Any]) -> list[ExchangeEvent]:
+        evs = _parse_hl_ws(frame, self.account)
+        self._events.extend(evs)
+        return evs
+
+    async def query_positions(self) -> tuple[VenuePosition, ...]:
+        if self.dry_run:
+            return ()
+        data = await self._post("/info", {"type": "clearinghouseState", "user": self.account})
+        out: list[VenuePosition] = []
+        aps = data.get("assetPositions") if isinstance(data, dict) else None
+        if isinstance(aps, list):
+            for item in aps:
+                pos = item.get("position") if isinstance(item, dict) else None
+                if not isinstance(pos, dict) or "szi" not in pos:
+                    continue
+                coin = str(pos.get("coin", ""))
+                entry = pos.get("entryPx")
+                out.append(VenuePosition(self.venue, coin, Decimal(str(pos["szi"])),
+                                         Decimal(str(entry)) if entry not in (None, "") else None))
+        return tuple(out)
+
+    async def query_balances(self) -> tuple[VenueBalance, ...]:
+        if self.dry_run:
+            return ()
+        data = await self._post("/info", {"type": "clearinghouseState", "user": self.account})
+        if not isinstance(data, dict):
+            return ()
+        ms = data.get("marginSummary") or {}
+        acc = data.get("withdrawable") or (ms.get("accountValue") if isinstance(ms, dict) else None)
+        if acc is None and isinstance(ms, dict):
+            acc = ms.get("accountValue")
+        if acc is None:
+            return ()
+        total = Decimal(str(ms.get("accountValue", acc) if isinstance(ms, dict) else acc))
+        avail = Decimal(str(data["withdrawable"])) if "withdrawable" in data else total
+        return (VenueBalance(self.venue, "USDC", total, avail),)
+
+    async def set_dead_man_switch(self, deadline_ms: int | None) -> DeadManAck:
+        env = self.sign_action(self.schedule_cancel_action(deadline_ms))
+        if self.dry_run:
+            return DeadManAck(self.venue, deadline_ms, self.clock.now_ms())
+        await self._post("/exchange", env)
+        return DeadManAck(self.venue, deadline_ms, self.clock.now_ms())
+
+    async def aclose(self) -> None:
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
+
+
+def _parse_hl_ws(frame: Mapping[str, Any], account: str) -> list[ExchangeEvent]:
+    evs: list[ExchangeEvent] = []
+    channel = str(frame.get("channel") or frame.get("type") or "")
+    data = frame.get("data") or frame
+    items: list[Any]
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict) and "fills" in data and isinstance(data["fills"], list):
+        items = data["fills"]
+        channel = "userEvents"
+    elif isinstance(data, dict) and "statuses" in data:
+        items = data["statuses"] if isinstance(data["statuses"], list) else [data]
+    else:
+        items = [data]
+    for row in items:
+        if not isinstance(row, dict):
+            continue
+        cid = row.get("cloid") or row.get("c") or (row.get("order") or {}).get("cloid") if isinstance(row.get("order"), dict) else row.get("cloid")
+        if not cid:
+            continue
+        cid = str(cid)
+        ts = int(row.get("time") or row.get("t") or 0)
+        if "px" in row and "sz" in row and ("userEvents" in channel or "fill" in channel.lower() or "closedPnl" in row):
+            try:
+                fill = FillReport(VenueId.HYPERLIQUID, str(row.get("tid") or row.get("hash") or cid), cid,
+                                  Decimal(str(row["sz"])), Decimal(str(row["px"])),
+                                  Decimal(str(row.get("fee") or 0)),
+                                  "maker" if str(row.get("dir") or row.get("crossed") or "") == "False"
+                                  or row.get("crossed") is False else "taker", ts)
+                evs.append(ExchangeEvent(EventKind.FILL, VenueId.HYPERLIQUID, cid, ts, fill=fill,
+                                         exchange_order_id=str(row.get("oid") or "")))
+                continue
+            except Exception:  # noqa: BLE001
+                pass
+        st = str(row.get("status") or "").lower()
+        kind = {"open": EventKind.ACK, "filled": EventKind.FILL, "canceled": EventKind.CANCELED,
+                "cancelled": EventKind.CANCELED, "rejected": EventKind.REJECT}.get(st)
+        if kind is not None:
+            evs.append(ExchangeEvent(kind, VenueId.HYPERLIQUID, cid, ts,
+                                     exchange_order_id=str(row.get("oid") or ""), reason=st))
+    return evs
+
+
+__all__ = ["TESTNET_REST", "TESTNET_WS", "HyperliquidExecution", "action_hash", "sign_l1_action"]

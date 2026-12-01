@@ -29,10 +29,11 @@ from typing import Any, Callable, Mapping
 
 from trader_core.aggregator import MultiVenueAggregator
 from trader_core.clock import Clock
-from trader_core.coordinator import ACTIVE, CoordinatorConfig, GroupStatus, PairCoordinator
+from trader_core.coordinator import CoordinatorConfig, GroupStatus, PairCoordinator
 from trader_core.dec import BPS, ZERO, dstr
-from trader_core.evaluator import BasisTracker, EvaluatorConfig, evaluate_all
-from trader_core.models import OpportunityStatus, Pair, VenueId
+from trader_core.decision_loop import DecisionLoop, DecisionLoopConfig
+from trader_core.evaluator import EvaluatorConfig
+from trader_core.models import VenueId
 from trader_core.oms import (LegRole, OmsConfig, OmsStore, OrderManager, OrderStatus, OrderUpdate, TimeInForce)
 from trader_core.paper_exchange import PaperExchange, default_rules
 from trader_core.registry import InstrumentRegistry
@@ -46,24 +47,7 @@ LIVE_DISCLAIMER = ("LIVE-BOOK PAPER / SIMULATED RESULT — real-time public L2 b
 MAKER_TIMEOUT_REASON = "maker timeout"
 
 
-@dataclass(frozen=True)
-class LivePaperConfig:
-    policy: str = "low-wear"                  # "low-wear" | "arbitrage"
-    q_usd: Decimal = Decimal(500)
-    hold_ms: int = 20_000
-    every_ms: int = 30_000                    # low-wear open cadence
-    decide_ms: int = 1_000
-    warmup_ms: int = 5_000
-    min_net_bps: Decimal = ZERO               # arbitrage policy threshold (risk-adjusted net bps)
-    basis_window_ms: int = 3_600_000
-    basis_min_samples: int = 10
-    pairs: tuple[Pair, ...] | None = None     # None = every pair of the registry
-
-    def __post_init__(self) -> None:
-        if self.policy not in ("low-wear", "arbitrage"):
-            raise ValueError("policy must be 'low-wear' or 'arbitrage'")
-        if not isinstance(self.q_usd, Decimal) or self.q_usd <= ZERO:
-            raise ValueError("q_usd must be a positive Decimal")
+LivePaperConfig = DecisionLoopConfig
 
 
 @dataclass
@@ -85,16 +69,19 @@ class LivePaperSession:
         self.exchange = PaperExchange(clock, registry, agg.book,
                                       default_rules(registry, dict(latency_ms) if latency_ms else None))
         self.risk = risk or RiskEngine(limits, registry)
+        self.risk.policy = config.policy
         self.oms = OrderManager(store, clock, self.exchange, oms or OmsConfig())
-        self.co = PairCoordinator(self.oms, self.risk, registry, clock, agg.state, coordinator or CoordinatorConfig(),
-                                  peg_fn=peg_fn)
-        self.basis = BasisTracker(window_ms=config.basis_window_ms, min_samples=config.basis_min_samples)
-        self.start_ms = clock.now_ms()
-        self.next_decision_ms = self.start_ms + config.warmup_ms
-        self.last_open_ms = -10 ** 18
-        self.opened_at: dict[str, int] = {}
-        self.draining = False
+        co_cfg = coordinator or CoordinatorConfig(close_mode=config.close_mode)
+        self.co = PairCoordinator(self.oms, self.risk, registry, clock, agg.state, co_cfg, peg_fn=peg_fn)
         self.m = ReplayMetrics(source="live websockets (read-only)", mode="", policy=config.policy)
+        self.loop = DecisionLoop(clock, registry, agg, ev_cfg=evaluator, risk=self.risk, oms=self.oms,
+                                 co=self.co, cfg=config, metrics=self.m)
+        self.basis = self.loop.basis
+        self.start_ms = self.loop.start_ms
+        self.next_decision_ms = self.loop.next_decision_ms
+        self.last_open_ms = self.loop.last_open_ms
+        self.opened_at = self.loop.opened_at
+        self.draining = self.loop.draining
         self.live = LiveStats()
         self.oms.listeners.append(self._on_update)
 
@@ -104,78 +91,23 @@ class LivePaperSession:
         if o.status is OrderStatus.CANCELING and o.client_order_id not in self.live.cancel_reasons:
             self.live.cancel_reasons[o.client_order_id] = o.reason
 
-    def _pair_allowed(self, pair: Pair) -> bool:
-        return self.cfg.pairs is None or pair in self.cfg.pairs
-
     # ------------------------------------------------------------------ main step
     def step(self) -> None:
         """One engine iteration at ``clock.now_ms()``: venue events, group driving, decisions on cadence."""
-        now = self.clock.now_ms()
-        self.co.step()
-        st = self.agg.state()
-        marks = self.co.marks(st)
-        expo = ZERO
-        for s in self.oms.positions.symbols():
-            ms = [marks[(v, s)] for v in VenueId if (v, s) in marks]
-            if ms:
-                expo += abs(self.oms.positions.net_base(s) * (sum(ms) / len(ms)))
-        self.m.peak_net_exposure_usd = max(self.m.peak_net_exposure_usd, expo)
-        if self.draining or now < self.next_decision_ms:
-            return
-        self.next_decision_ms = now + self.cfg.decide_ms
-        for s in self.registry.symbols():
-            prices = {v: st.oracle[(v, s)] for v in VenueId if (v, s) in st.oracle}
-            if len(prices) >= 2:
-                self.registry.update_oracle_prices(s, prices, now)
-        res = evaluate_all(st, self.registry, [self.cfg.q_usd], self.basis.snapshot(now), self.ev_cfg)
-        self.basis.observe(st, self.registry, self.cfg.q_usd)
-        self.m.decisions += 1
-        for gid, t0 in list(self.opened_at.items()):
-            if now - t0 >= self.cfg.hold_ms and self.co.groups[gid].status is GroupStatus.OPEN:
-                self.co.close(gid)
-                self.opened_at.pop(gid)
-        busy = {g.symbol for g in self.co.groups.values() if g.status in ACTIVE or g.status is GroupStatus.OPEN}
-        cand = None
-        if self.cfg.policy == "arbitrage":
-            for o in res.arbitrage:
-                if o.status is OpportunityStatus.OK and self._pair_allowed(o.pair) \
-                        and (o.risk_adjusted_net_bps or ZERO) > self.cfg.min_net_bps and o.canonical_symbol not in busy:
-                    cand = o
-                    break
-        elif now - self.last_open_ms >= self.cfg.every_ms:
-            for o in res.low_wear_hedge:
-                if o.status in (OpportunityStatus.OK, OpportunityStatus.BASIS_WARMUP) and o.net_bps is not None \
-                        and self._pair_allowed(o.pair) and o.canonical_symbol not in busy:
-                    cand = o
-                    break
-        if cand is None:
-            return
-        r = self.co.open(cand)
-        self.last_open_ms = now
-        if r.approved:
-            self.m.intents_approved += 1
-            self.m.theoretical_open_spread_bps_sum += cand.open_spread_bps or ZERO
-            self.m.theoretical_net_bps_sum += cand.net_bps or ZERO
-            self.m.theoretical_wear_bps_sum += cand.round_trip_wear_bps or ZERO
-            if r.group_id is not None:
-                self.opened_at[r.group_id] = now
-        else:
-            self.m.intents_rejected += 1
-            for c in r.decision.reject_reasons:
-                self.m.reject_codes[c] = self.m.reject_codes.get(c, 0) + 1
+        self.loop.step()
+        # keep aliases in sync (DecisionLoop owns the mutable flags)
+        self.next_decision_ms = self.loop.next_decision_ms
+        self.last_open_ms = self.loop.last_open_ms
+        self.draining = self.loop.draining
 
     def begin_drain(self) -> None:
         """Stop opening; close every OPEN group (risk-reducing closes)."""
-        self.draining = True
-        for gid in list(self.opened_at):
-            if self.co.groups[gid].status is GroupStatus.OPEN:
-                self.co.close(gid)
-        for g in self.co.groups.values():
-            if g.status is GroupStatus.OPEN:
-                self.co.close(g.group_id)
+        self.loop.begin_drain()
+        self.draining = self.loop.draining
 
     def drained(self) -> bool:
-        return not any(g.status in ACTIVE for g in self.co.groups.values()) and not self.oms.open_orders()
+        return self.loop.drained()
+
 
     def next_wake_ms(self, step_ms: int) -> int:
         now = self.clock.now_ms()

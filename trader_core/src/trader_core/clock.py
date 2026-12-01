@@ -6,6 +6,13 @@ import time
 from typing import Protocol, runtime_checkable
 
 
+def utc_yyyymmdd(now_ms: int) -> str:
+    """UTC calendar date of an integer Unix-ms timestamp. No float, no datetime."""
+    if not isinstance(now_ms, int) or isinstance(now_ms, bool) or now_ms < 0:
+        raise ValueError("now_ms must be a non-negative int")
+    return time.strftime("%Y-%m-%d", time.gmtime(now_ms // 1000))
+
+
 @runtime_checkable
 class Clock(Protocol):
     def now_ms(self) -> int:
@@ -41,3 +48,6 @@ class FakeClock:
         if not isinstance(ms, int) or isinstance(ms, bool) or ms < self._now:
             raise ValueError("FakeClock never moves backwards")
         self._now = ms
+
+
+__all__ = ["Clock", "FakeClock", "SystemClock", "utc_yyyymmdd"]

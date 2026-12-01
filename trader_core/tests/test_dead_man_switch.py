@@ -9,7 +9,7 @@ import pytest
 from conftest import A, H, L, T0, World
 from trader_core.clock import FakeClock
 from trader_core.dead_man_switch import (DMS_REFRESH_MS, DMS_WINDOW_MS, DeadManSwitchManager, DmsConfigError,
-                                         DmsEventKind, DmsVenueConfig)
+                                         DmsEventKind, DmsVenueConfig, lighter_dms_config)
 from trader_core.exec_base import DeadManAck, ExecutionAdapter, QueryResult, RetryableNetworkError
 from trader_core.models import PAIR_ARCUS_HL, PAIR_HL_LIGHTER, TradeIntent, VenueId
 from trader_core.risk import PortfolioState, RejectCode, RiskEngine, RiskLimits
@@ -69,7 +69,7 @@ class Rig:
         self.clock = self.w.clock
         self.risk = RiskEngine(RiskLimits(), self.w.registry)
         self.venues = {v: MockVenue(v, self.clock) for v in venues}
-        cfg = {v: DmsVenueConfig(v, dms_key_slot=3, order_key_slot=2) if v is L else DmsVenueConfig(v)
+        cfg = {v: lighter_dms_config(dms_key_slot=3, order_key_slot=2) if v is L else DmsVenueConfig(v)
                for v in venues}
         self.m = DeadManSwitchManager(self.clock, self.venues, self.risk, cfg)
 
@@ -110,24 +110,28 @@ def test_defaults_match_the_brief() -> None:
 def test_normal_renewal_cadence_and_strictly_later_deadlines() -> None:
     r = Rig()
     r.run(61_000)
-    for v, mv in r.venues.items():
+    for v in (A, H):
+        mv = r.venues[v]
         assert mv.calls == [T0 + 60_000, T0 + 80_000, T0 + 100_000, T0 + 120_000], (v, mv.calls)
         assert r.kinds(v) == [DmsEventKind.ARMED] + [DmsEventKind.RENEWED] * 3
-        assert mv.resting == {"c-1", "c-2"} and mv.cancelled_at is None      # never expired while alive
-    assert r.m.deadline(A) == T0 + 120_000 and r.risk.blocked_venues == {}
+        assert mv.resting == {"c-1", "c-2"} and mv.cancelled_at is None
+    # Lighter legal window is 360 s / 120 s refresh (5 min official minimum) — not yet renewed at +61 s
+    assert r.venues[L].calls == [T0 + 360_000] and r.kinds(L) == [DmsEventKind.ARMED]
+    assert r.m.deadline(A) == T0 + 120_000 and r.m.deadline(L) == T0 + 360_000
+    assert r.risk.blocked_venues == {}
     assert r.m.next_due_ms() == T0 + 80_000
 
 
 def test_two_consecutive_failures_block_opens_but_not_risk_reducing() -> None:
     r = Rig()
-    asyncio.run(r.m.tick())                               # armed at T0
+    asyncio.run(r.m.tick())                               # armed at T0 (Lighter window 360 s)
     r.venues[L].fail = 2
-    r.advance(20_000)
-    asyncio.run(r.m.tick())                               # failure 1 -> retry in 5 s, not blocked yet
+    r.advance(120_000)
+    asyncio.run(r.m.tick())                               # failure 1 -> retry in 30 s, not blocked yet
     assert r.risk.venue_block_reason(L) is None and r.m.state(L).consecutive_failures == 1
-    r.advance(5_000)
+    r.advance(30_000)
     ev = asyncio.run(r.m.tick())                          # failure 2 -> block + ALERT
-    assert [e.kind for e in ev] == [DmsEventKind.RENEW_FAILED, DmsEventKind.ALERT_OPENS_BLOCKED]
+    assert [e.kind for e in ev if e.venue is L] == [DmsEventKind.RENEW_FAILED, DmsEventKind.ALERT_OPENS_BLOCKED]
     alert = ev[-1]
     assert alert.level == "ALERT" and alert.venue is L and "2x" in alert.detail
     assert r.clock.now_ms() < r.m.deadline(L)             # blocked BEFORE the venue-side deadline expires
@@ -172,16 +176,18 @@ def test_block_keeps_first_reason_and_counts_failures() -> None:
 
 def test_process_stop_venue_auto_cancels_after_60s_not_before() -> None:
     r = Rig()
-    r.run(30_000)                                         # alive: armed T0, renewed T0+20 s -> deadline T0+80 s
-    last = {v: r.m.deadline(v) for v in r.venues}
-    assert set(last.values()) == {T0 + 80_000}
+    r.run(30_000)                                         # A/H: armed T0, renewed T0+20 s -> deadline T0+80 s
+    assert r.m.deadline(A) == T0 + 80_000 and r.m.deadline(H) == T0 + 80_000
+    assert r.m.deadline(L) == T0 + 360_000                 # Lighter not yet refreshed
     stop = r.clock.now_ms()                               # process dies at T0+30 s (no tick, no disarm)
     r.run(49_000, alive=False)
-    assert all(mv.resting for mv in r.venues.values())    # T0+79 s: still resting
+    assert all(r.venues[v].resting for v in (A, H, L))    # T0+79 s: A/H still resting; Lighter far from 360 s
     r.run(1_000, alive=False)
-    for mv in r.venues.values():
+    for v in (A, H):
+        mv = r.venues[v]
         assert not mv.resting and mv.cancelled_at == T0 + 80_000
         assert mv.cancelled_at - stop <= DMS_WINDOW_MS    # within 60 s of the last heartbeat window
+    assert r.venues[L].resting                            # Lighter deadline still in the future
 
 
 def test_clean_disarm_sends_none() -> None:
@@ -204,13 +210,16 @@ def test_deadline_always_strictly_increases() -> None:
 
 # ------------------------------------------------------------------ config validation
 def test_lighter_requires_distinct_dms_key_slot() -> None:
+    legal = dict(window_ms=360_000, refresh_ms=120_000, retry_ms=30_000)
     with pytest.raises(DmsConfigError, match="71003"):
-        DmsVenueConfig(L)
+        DmsVenueConfig(L, **legal)                         # missing dedicated dms_key_slot
     with pytest.raises(DmsConfigError, match="71003"):
-        DmsVenueConfig(L, dms_key_slot=2, order_key_slot=2)
-    assert DmsVenueConfig(L, dms_key_slot=4, order_key_slot=2).dms_key_slot == 4
+        DmsVenueConfig(L, dms_key_slot=2, order_key_slot=2, **legal)
+    assert lighter_dms_config(dms_key_slot=4, order_key_slot=2).dms_key_slot == 4
     with pytest.raises(DmsConfigError):
-        DmsVenueConfig(L, dms_key_slot=-1, order_key_slot=2)
+        lighter_dms_config(dms_key_slot=-1, order_key_slot=2)
+    with pytest.raises(DmsConfigError, match="outside"):
+        DmsVenueConfig(L, dms_key_slot=4, order_key_slot=2)   # default 60 s window is below the 5 min official min
 
 
 @pytest.mark.parametrize("kw", [{"refresh_ms": 60_000}, {"refresh_ms": 30_000}, {"retry_ms": 25_000},

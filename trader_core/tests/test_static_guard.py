@@ -16,7 +16,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = sorted((ROOT / "src").rglob("*.py"))
 SCRIPTS = sorted((ROOT / "scripts").rglob("*.py"))
 # Sprint 4A boundary: the transport is the ONLY module allowed to import network libraries / open sockets.
-NETWORK_ALLOWED = {"live_transport.py"}
+NETWORK_ALLOWED = {"live_transport.py", "exec_arcus.py", "exec_hyperliquid.py", "exec_lighter.py"}
 
 
 def test_src_is_scanned() -> None:
@@ -27,7 +27,9 @@ def test_src_is_scanned() -> None:
             # Sprint 4B
             "oms.py", "oms_store.py", "positions.py", "coordinator.py", "paper_exchange.py", "replay.py",
             # Sprint 5A
-            "peg_feed.py", "exec_base.py", "dead_man_switch.py", "live_paper.py"} <= names
+            "peg_feed.py", "exec_base.py", "dead_man_switch.py", "live_paper.py",
+            # Sprint 5B
+            "decision_loop.py", "exec_arcus.py", "exec_hyperliquid.py", "exec_lighter.py"} <= names
 
 
 def test_no_float_anywhere_in_src() -> None:
@@ -50,7 +52,8 @@ def test_system_time_only_in_clock_module() -> None:
                 if any(m in ("time", "datetime") for m in mods):
                     assert path.name == "clock.py" and mods == ["time"], f"time/datetime import in {path}"
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "time":
-                assert path.name == "clock.py" and node.attr == "time_ns", f"time.{node.attr} in {path}"
+                assert path.name == "clock.py" and node.attr in ("time_ns", "strftime", "gmtime"), (
+                    f"time.{node.attr} in {path}")
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 assert node.func.id != "now_ms", f"free now_ms() call in {path}:{node.lineno} (use an injected Clock)"
             if isinstance(node, ast.Attribute) and node.attr in ("utcnow", "monotonic", "perf_counter"):
@@ -92,9 +95,20 @@ def test_sensitive_block_is_data_only() -> None:
     assert all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in val.elts)
 
 
+# Sprint 5B: execution adapters (and the testnet smoke script) are the only files allowed to name
+# venue order verbs / signing libraries. The no-binary / no-ctypes / no-cffi / no-mnemonic rule stays
+# EVERYWHERE, including those files. See the module docstrings for the license / security boundary.
+SIGNING_ALLOWED = {"exec_arcus.py", "exec_hyperliquid.py", "exec_lighter.py", "run_testnet_smoke.py"}
+BINARY_STILL_BANNED = re.compile(r"ctypes|cffi|\.so\b|mnemonic|seed_?phrase", re.IGNORECASE)
+
+
 def test_read_only_no_keys_no_transactions_no_network() -> None:
     for path in SRC + SCRIPTS:
         text = _guard_text(path)
+        if path.name in SIGNING_ALLOWED:
+            hits = [m.group(0) for m in BINARY_STILL_BANNED.finditer(text)]
+            assert not hits, f"{path}: binary/mnemonic hit {hits}"
+            continue
         hits = [m.group(0) for m in BANNED.finditer(text)]
         assert not hits, f"{path}: {hits}"
     for path in SRC:
@@ -135,7 +149,9 @@ PURE_MODULES = {"models.py", "evaluator.py", "risk.py", "registry.py", "registry
                 # Sprint 4B: execution stack is Sans-I/O too (no network, no file I/O, no storage import)
                 "oms.py", "positions.py", "coordinator.py", "paper_exchange.py", "replay.py",
                 # Sprint 5A: peg parsing, execution interface/guard, DMS manager and the live-paper engine
-                "peg_feed.py", "exec_base.py", "dead_man_switch.py", "live_paper.py"}
+                "peg_feed.py", "exec_base.py", "dead_man_switch.py", "live_paper.py",
+                # Sprint 5B: shared decision cadence (still Sans-I/O)
+                "decision_loop.py"}
 ASYNCIO_NET_ATTRS = {"open_connection", "start_server", "create_connection", "create_datagram_endpoint",
                      "sock_connect", "getaddrinfo", "open_unix_connection", "start_unix_server", "create_server"}
 
@@ -204,7 +220,7 @@ def test_paper_exchange_is_the_only_gateway_implementation() -> None:
 
 def test_execution_stack_never_touches_transport_or_network() -> None:
     for name in ("oms.py", "oms_store.py", "positions.py", "coordinator.py", "paper_exchange.py", "replay.py",
-                 "exec_base.py", "dead_man_switch.py", "live_paper.py", "peg_feed.py"):
+                 "exec_base.py", "dead_man_switch.py", "live_paper.py", "peg_feed.py", "decision_loop.py"):
         path = next(p for p in SRC if p.name == name)
         mods = _imports(ast.parse(path.read_text()))
         assert not {m.split(".")[0] for m in mods} & NETWORK_MODULES, name
@@ -228,9 +244,19 @@ SIGNING_MODULES = {"nacl", "eth_account", "eth_keys", "eth_keyfile", "coincurve"
 BINARY_SUFFIXES = {".so", ".dylib", ".dll", ".pyd"}
 
 
+SIGNING_IMPORT_ALLOWED = SIGNING_ALLOWED | {
+    "test_exec_arcus.py", "test_exec_hyperliquid.py", "test_exec_lighter.py", "test_testnet_smoke_dry_run.py",
+}
+
+
 def test_no_signing_libraries_imported() -> None:
+    """Sans-I/O core and paper scripts must not import signing libs. Sprint 5B exec adapters + their tests may
+    import well-known pure-Python libs (PyNaCl, eth-account, msgpack) only. ctypes/cffi stay banned everywhere."""
     for path in SRC + SCRIPTS + sorted((ROOT / "tests").rglob("*.py")):
         mods = {m.split(".")[0] for m in _imports(ast.parse(path.read_text()))}
+        if path.name in SIGNING_IMPORT_ALLOWED:
+            assert not mods & {"ctypes", "cffi", "mnemonic"}, f"{path}: {mods}"
+            continue
         assert not mods & SIGNING_MODULES, f"{path}: {mods & SIGNING_MODULES}"
 
 
@@ -257,7 +283,10 @@ def test_execution_adapter_is_protocol_only() -> None:
                 methods = {n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
                 if {"submit_order", "cancel_order", "set_dead_man_switch"} & methods:
                     impls.append((path.name, node.name))
-    assert impls == [("exec_base.py", "ExecutionAdapter")], impls
+    # Sprint 5B: Protocol plus the three testnet adapters (no other implementations).
+    assert sorted(impls) == [("exec_arcus.py", "ArcusExecution"), ("exec_base.py", "ExecutionAdapter"),
+                             ("exec_hyperliquid.py", "HyperliquidExecution"),
+                             ("exec_lighter.py", "LighterExecution")], impls
 
 
 def test_live_paper_script_has_no_order_path_to_network() -> None:

@@ -110,3 +110,24 @@ uv run python scripts/run_paper_replay.py --synthetic --duration-s 600          
 * Sprint 4B: Arcus `goodTilTime` "≥ 1 month" modelled as 30 days; Lighter GTT taker bump assumed = taker bump; min
   notional not enforced for reduce-only orders; Arcus `clientId` charset; maker adverse-selection 0.5 bps placeholder;
   paper engine has no queue model and does not deplete the book — all `TODO: VERIFY_FROM_DOCS` / calibration.
+
+
+## Sprint 5B (testnet execution)
+
+Branch work: shared `DecisionLoop`, low-wear wear-budget breakers, `close_mode=maker_first`,
+and three **testnet-only** execution adapters (`exec_arcus.py`, `exec_hyperliquid.py`, `exec_lighter.py`).
+
+* EnvironmentGuard hard-denies mainnet hosts and Lighter chain 304 / 466324. It applies to
+  **execution / authenticated** paths. The 5A live-paper runner still uses public **mainnet**
+  market-data websockets (read-only); putting the guard on `live_transport` would break green-poke-1 paper.
+* Credentials: copy `.env.example` to `.env` (gitignored). Never commit secrets.
+* Lighter official signer is a C shared library / WASM from lighter-go and is **not bundled**.
+  Inject a `LighterSigner`. The static guard's no-`.so` / no-`ctypes` / no-`cffi` rule stays.
+* Smoke (offline):
+
+      set -a && source .env && set +a   # optional; --dry-run-sign can synthesize throwaway keys
+      uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --dry-run-sign
+      uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --dry-run-sign --test-dms-kill
+
+  `--test-dms-kill` wait is **derived from each venue's configured window + 5 s**, not a hard 65 s.
+  Lighter's official minimum lead is 5 minutes (default window 360 s → wait 365 s).

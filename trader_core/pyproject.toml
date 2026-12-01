@@ -1,10 +1,13 @@
 [project]
 name = "trader-core"
 version = "0.1.0"
-description = "Arcus x Entropy(Hyperliquid) x Lighter multi-venue core (READ-ONLY, Decimal-only; network I/O only in live_transport.py)"
+description = "Arcus x Entropy(Hyperliquid) x Lighter multi-venue core (Decimal-only; network I/O only in live_transport.py and Sprint 5B exec_*.py testnet adapters)"
 requires-python = ">=3.12"
 dependencies = [
     "aiohttp>=3.9",
+    "eth-account>=0.13",
+    "msgpack>=1.0",
+    "pynacl>=1.5",
     "websockets>=12",
 ]
 

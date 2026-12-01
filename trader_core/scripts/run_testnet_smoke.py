@@ -33,9 +33,9 @@ adapters do.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 import sys
-import time
 import copy
 from decimal import Decimal
 from pathlib import Path
@@ -160,10 +160,10 @@ def book_spec(listing: Any, *, min_base: Decimal = ZERO) -> dict[str, Decimal]:
     }
 
 
-def phase2_place(adapters: Mapping[VenueId, Any], symbol: str, natives: Mapping[VenueId, str],
-                 q_usd: Decimal, mids: Mapping[VenueId, Decimal],
-                 specs: Mapping[VenueId, Mapping[str, Decimal]],
-                 clock_ms: int, *, dry: bool, phase: str = "2") -> list[str]:
+async def phase2_place(adapters: Mapping[VenueId, Any], symbol: str, natives: Mapping[VenueId, str],
+                       q_usd: Decimal, mids: Mapping[VenueId, Decimal],
+                       specs: Mapping[VenueId, Mapping[str, Decimal]],
+                       clock_ms: int, *, dry: bool, phase: str = "2") -> list[str]:
     kind = "dry-run" if dry else "LIVE testnet"
     notes = [f"phase {phase} ({kind}): post-only 5% through the far touch of each venue TESTNET mid "
              f"(buy price floored to tick, qty aligned to lot / mins), then cancel"]
@@ -177,8 +177,8 @@ def phase2_place(adapters: Mapping[VenueId, Any], symbol: str, natives: Mapping[
         raw_qty = q_usd / mid
         qty = align_qty(raw_qty, sp["lot"], far, min_base=sp["min_base"], min_quote=sp["min_quote"])
         order = build_dummy_order(v, symbol, natives[v], qty, far, clock_ms)
-        _run(ad.submit_order(order))
-        _run(ad.cancel_order(order))
+        await ad.submit_order(order)
+        await ad.cancel_order(order)
         notes.append(f"  {v.value}: mid={mid} far={far} qty={qty} tick={sp['tick']} lot={sp['lot']} "
                      f"client_order_id={order.client_order_id}")
     return notes
@@ -240,7 +240,6 @@ def phase3_note() -> list[str]:
 
 def _run(coro: Any) -> Any:
     if hasattr(coro, "__await__"):
-        import asyncio
         return asyncio.run(coro)
     return coro
 
@@ -502,70 +501,74 @@ def main(argv: list[str] | None = None) -> int:
     q_usd = Decimal(args.q_usd)
 
     phases = {"1", "2", "3"} if args.phase == "all" else {args.phase}
-    if not dry and "1" in phases:
-        notes.append("LIVE phase 1 would query balances/positions and arm scheduleCancel — not executed in this "
-                     "invocation without operator confirmation on green-poke-1.")
-        # We still refuse to send from a non-dry run unless the operator really wants it; this box must stay dry.
-        # Live body is left for green-poke-1; the script will call the adapters when --dry-run-sign is absent.
-        import asyncio
 
-        async def _live1() -> None:
-            for v, ad in adapters.items():
-                bals = await ad.query_balances()
-                poss = await ad.query_positions()
-                ack = await ad.set_dead_man_switch(clock.now_ms() + windows[v])
-                notes.append(f"  {v.value}: balances={bals} positions={poss} dms={ack}")
+    async def _aclose_all() -> None:
+        for ad in adapters.values():
+            close = getattr(ad, "aclose", None)
+            if close is not None:
+                await close()
+
+    async def _run_live() -> None:
+        """Single event loop for every live phase so aiohttp sessions stay on one loop."""
         try:
-            asyncio.run(_live1())
-        except OfficialSignerNotAvailable as exc:
-            notes.append(f"Lighter official signer unavailable: {exc}")
-            return 2
-    elif "1" in phases:
-        notes += phase1_dry(adapters, windows, now)
-
-    if "2" in phases:
-        try:
-            notes += phase2_place(adapters, args.symbol, natives, q_usd, mids, book_specs, now, dry=dry)
-        except OfficialSignerNotAvailable as exc:
-            notes.append(f"Lighter official signer unavailable: {exc}")
-            return 2
-
-    if args.test_dms_kill:
-        notes.append("--test-dms-kill: wait is derived from each venue window + "
-                     f"{DMS_KILL_MARGIN_MS} ms margin (NOT a hard 65 s):")
-        for v, w in windows.items():
-            wait = dms_wait_ms(w)
-            notes.append(f"  {v.value}: window_ms={w} wait_ms={wait} ({(wait + 999) // 1000} s)")
-        if dry:
-            notes.append("  dry-run: not sleeping and not reconnecting (zero network).")
-        else:
-            wait = max(dms_wait_ms(w) for w in windows.values())
-            notes.append(f"  live: would stop renewing, wait {wait} ms, reconnect and confirm venue-side cancel-all.")
-            time.sleep((wait + 999) // 1000)
-            notes.append("  (live reconnect / query lives on green-poke-1; see the Sprint 5B report.)")
-
-    if "3" in phases:
-        if dry:
-            notes += phase3_note()
-            notes.append("phase 3 dry-run: far-touch tick/lot alignment is the same helper as phase 2 "
-                         "(buy floor, sell ceil, qty bumped by whole lots to mins).")
-        else:
-            import asyncio
-
-            async def _live3() -> None:
+            if "1" in phases:
+                for v, ad in adapters.items():
+                    bals = await ad.query_balances()
+                    poss = await ad.query_positions()
+                    ack = await ad.set_dead_man_switch(clock.now_ms() + windows[v])
+                    notes.append(f"  {v.value}: balances={bals} positions={poss} dms={ack}")
+            if "2" in phases:
+                notes.extend(await phase2_place(adapters, args.symbol, natives, q_usd, mids, book_specs, now,
+                                                dry=False))
+            if args.test_dms_kill:
+                notes.append("--test-dms-kill: wait is derived from each venue window + "
+                             f"{DMS_KILL_MARGIN_MS} ms margin (NOT a hard 65 s):")
+                for v, w in windows.items():
+                    wait = dms_wait_ms(w)
+                    notes.append(f"  {v.value}: window_ms={w} wait_ms={wait} ({(wait + 999) // 1000} s)")
+                wait = max(dms_wait_ms(w) for w in windows.values())
+                notes.append(f"  live: stop renewing, wait {wait} ms, then query to confirm venue-side cancel-all.")
+                await asyncio.sleep((wait + 999) // 1000)
+                for v, ad in adapters.items():
+                    bals = await ad.query_balances()
+                    poss = await ad.query_positions()
+                    notes.append(f"  after DMS wait {v.value}: balances={bals} positions={poss}")
+            if "3" in phases:
                 for v, ad in adapters.items():
                     bals = await ad.query_balances()
                     poss = await ad.query_positions()
                     notes.append(f"  phase 3 {v.value}: balances={bals} positions={poss}")
-            try:
-                asyncio.run(_live3())
                 notes.append("phase 3 live: OMS reconciliation should call query_order on each client_order_id "
                              "(Lighter accountActiveOrders / accountInactiveOrders).")
-                notes += phase2_place(adapters, args.symbol, natives, q_usd, mids, book_specs, now,
-                                      dry=False, phase="3")
-            except OfficialSignerNotAvailable as exc:
-                notes.append(f"Lighter official signer unavailable: {exc}")
-                return 2
+                notes.extend(await phase2_place(adapters, args.symbol, natives, q_usd, mids, book_specs, now,
+                                                dry=False, phase="3"))
+        finally:
+            await _aclose_all()
+
+    if dry:
+        if "1" in phases:
+            notes += phase1_dry(adapters, windows, now)
+        if "2" in phases:
+            notes += _run(phase2_place(adapters, args.symbol, natives, q_usd, mids, book_specs, now, dry=True))
+        if args.test_dms_kill:
+            notes.append("--test-dms-kill: wait is derived from each venue window + "
+                         f"{DMS_KILL_MARGIN_MS} ms margin (NOT a hard 65 s):")
+            for v, w in windows.items():
+                wait = dms_wait_ms(w)
+                notes.append(f"  {v.value}: window_ms={w} wait_ms={wait} ({(wait + 999) // 1000} s)")
+            notes.append("  dry-run: not sleeping and not reconnecting (zero network).")
+        if "3" in phases:
+            notes += phase3_note()
+            notes.append("phase 3 dry-run: far-touch tick/lot alignment is the same helper as phase 2 "
+                         "(buy floor, sell ceil, qty bumped by whole lots to mins).")
+    else:
+        try:
+            asyncio.run(_run_live())
+        except OfficialSignerNotAvailable as exc:
+            notes.append(f"Lighter official signer unavailable: {exc}")
+            for line in notes:
+                print(line)
+            return 2
 
     for line in notes:
         print(line)

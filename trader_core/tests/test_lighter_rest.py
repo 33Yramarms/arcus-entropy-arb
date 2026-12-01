@@ -93,5 +93,11 @@ def test_parse_trades_size_price_are_decimals_fee_unscaled() -> None:
 
 
 def test_next_nonce() -> None:
+    # Official OpenAPI field is `nonce` (int64).
+    assert parse_next_nonce({"code": 200, "nonce": "17"}) == 17
+    assert parse_next_nonce({"code": 200, "nonce": 17}) == 17
+    # Official field wins if both are present.
+    assert parse_next_nonce({"nonce": 3, "next_nonce": 99}) == 3
+    # Unofficial alias kept only so older local fixtures still parse.
     assert parse_next_nonce({"next_nonce": "17"}) == 17
     assert parse_next_nonce({"code": 200}) is None

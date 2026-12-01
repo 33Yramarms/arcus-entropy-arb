@@ -216,3 +216,237 @@ def test_local_http_signer_rejects_non_loopback_and_talks_to_mock() -> None:
         assert sig.create_auth_token(deadline_unix=1, api_key_index=4, account_index=0) == "tok"
     finally:
         httpd.shutdown()
+
+
+def test_query_order_parses_official_nextNonce_field() -> None:
+    ad = _exec()
+    ad.dry_run = False
+
+    async def fake_get(path: str, params: dict[str, str], *, headers: dict[str, str] | None = None):
+        if path.endswith("/nextNonce"):
+            assert params["account_index"] == "3" and params["api_key_index"] == "4"
+            return {"code": 200, "nonce": 11}  # official field name
+        if path.endswith("/accountActiveOrders"):
+            return {"code": 200, "orders": []}
+        if path.endswith("/accountInactiveOrders"):
+            return {"code": 200, "orders": [{
+                "order_index": 9, "client_order_index": 42, "order_id": "ord-9",
+                "client_order_id": "42", "initial_base_amount": "0.001",
+                "remaining_base_amount": "0", "filled_base_amount": "0.001",
+                "price": "60000.0", "status": "filled",
+            }]}
+        raise AssertionError(path)
+
+    ad._get = fake_get  # type: ignore[method-assign]
+    result = asyncio.run(ad.query_order("42"))
+    assert result.next_nonce == 11
+
+
+def _patch_guard(ad: LighterExecution, monkeypatch: pytest.MonkeyPatch, rest_url: str) -> LighterExecution:
+    ad.dry_run = False
+    ad.rest_url = rest_url.rstrip("/")
+    monkeypatch.setattr(ad.guard, "check_endpoint", lambda *a, **k: None)
+    monkeypatch.setattr(ad.guard, "check_chain_id", lambda *a, **k: None)
+    return ad
+
+
+async def _start_app(app: object) -> tuple[str, object]:
+    from aiohttp import web
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    return f"http://127.0.0.1:{port}", runner
+
+
+def test_send_tx_is_form_urlencoded_and_nonce_slots_are_independent(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Live sendTx uses form fields tx_type/tx_info (not JSON txType/txInfo).
+
+    Trade slot 4 and DMS slot 5 fetch and increment nextNonce independently.
+    """
+    from aiohttp import web
+    from trader_core.exec_lighter import TX_L2_CANCEL_ALL_ORDERS, TX_L2_CANCEL_ORDER, TX_L2_CREATE_ORDER
+
+    posts: list[dict[str, str]] = []
+    next_calls: list[dict[str, str]] = []
+    slot_next = {"4": 20, "5": 3}
+
+    async def sendtx(request: web.Request) -> web.Response:
+        assert request.content_type.startswith("application/x-www-form-urlencoded")
+        raw = (await request.read()).decode()
+        assert "txType=" not in raw and "tx_info=" in raw and "tx_type=" in raw
+        data = {k: v for k, v in (p.split("=", 1) for p in raw.split("&") if p)}
+        from urllib.parse import unquote_plus
+        data = {unquote_plus(k): unquote_plus(v) for k, v in data.items()}
+        posts.append(data)
+        return web.json_response({"code": 200, "tx_hash": "0xabc", "predicted_execution_time_ms": 1})
+
+    async def nextnonce(request: web.Request) -> web.Response:
+        params = dict(request.query)
+        next_calls.append(params)
+        idx = params["api_key_index"]
+        return web.json_response({"code": 200, "nonce": slot_next[idx]})
+
+    app = web.Application()
+    app.router.add_post("/api/v1/sendTx", sendtx)
+    app.router.add_get("/api/v1/nextNonce", nextnonce)
+
+    async def go() -> None:
+        url, runner = await _start_app(app)
+        ad = _patch_guard(_exec(), monkeypatch, url)
+        try:
+            o1 = _order(nonce=None, coi=1)
+            await ad.submit_order(o1)
+            assert o1.nonce == 20  # venue SoT overwrites missing/stale OMS hint
+            await ad.cancel_order(o1)
+            assert o1.cancel_nonce == 21
+            await ad.set_dead_man_switch(T0 + 360_000)
+            # second trade tx after cancel must not bump the DMS slot
+            o2 = _order(nonce=99, coi=2)  # stale OMS preferred 99 != venue 22
+            await ad.submit_order(o2)
+            assert o2.nonce == 22
+        finally:
+            await ad.aclose()
+            await runner.cleanup()
+
+    asyncio.run(go())
+    assert [c["api_key_index"] for c in next_calls] == ["4", "5"]
+    assert [c["account_index"] for c in next_calls] == ["3", "3"]
+    assert [p["tx_type"] for p in posts] == [
+        str(TX_L2_CREATE_ORDER), str(TX_L2_CANCEL_ORDER),
+        str(TX_L2_CANCEL_ALL_ORDERS), str(TX_L2_CREATE_ORDER),
+    ]
+    assert all("tx_info" in p and "txType" not in p and "txInfo" not in p for p in posts)
+    assert "price_protection" not in posts[0]  # official default true when omitted
+
+
+def test_nonce_cache_invalidates_on_nonce_error_and_network_not_on_20001(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiohttp import web
+    from trader_core.exec_base import BusinessRejectError, RetryableNetworkError
+
+    next_calls: list[str] = []
+    send_n = {"n": 0}
+
+    async def sendtx(request: web.Request) -> web.Response:
+        send_n["n"] += 1
+        n = send_n["n"]
+        await request.read()
+        if n == 1:
+            return web.json_response({"code": 20001, "message": "invalid param "})
+        if n == 2:
+            return web.json_response({"code": 21104, "message": "invalid nonce"})
+        if n == 3:
+            raise web.HTTPGatewayTimeout()
+        return web.json_response({"code": 200, "tx_hash": "0xok", "predicted_execution_time_ms": 1})
+
+    async def nextnonce(request: web.Request) -> web.Response:
+        next_calls.append(str(request.query["api_key_index"]))
+        return web.json_response({"code": 200, "nonce": 40})
+
+    app = web.Application()
+    app.router.add_post("/api/v1/sendTx", sendtx)
+    app.router.add_get("/api/v1/nextNonce", nextnonce)
+
+    async def go() -> None:
+        url, runner = await _start_app(app)
+        ad = _patch_guard(_exec(), monkeypatch, url)
+        try:
+            o = _order(nonce=None, coi=1)
+            with pytest.raises(BusinessRejectError, match="invalid param"):
+                await ad.submit_order(o)
+            assert ad._nonce_next[4] == 40  # unused nonce kept (20001 does not consume or refetch)
+            with pytest.raises(BusinessRejectError, match="invalid nonce"):
+                await ad.submit_order(o)
+            assert 4 not in ad._nonce_next  # nonce-class invalidates
+            with pytest.raises((RetryableNetworkError, BusinessRejectError, Exception)):
+                await ad.submit_order(o)
+            assert 4 not in ad._nonce_next
+            await ad.submit_order(o)
+            assert o.nonce == 40
+            assert ad._nonce_next[4] == 41
+        finally:
+            await ad.aclose()
+            await runner.cleanup()
+
+    asyncio.run(go())
+    # fetch, (20001 no refetch), (21104 invalidate), refetch on next, (timeout invalidate), refetch, success
+    assert next_calls == ["4", "4", "4"]
+
+
+def test_submit_then_cancel_reuses_one_session_without_loop_warnings(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """One asyncio.run: submit_order then cancel_order reuse the same ClientSession.
+
+    No 'Event loop is closed' and no 'Unclosed client session' / ResourceWarning.
+    """
+    import gc
+    import warnings
+    from aiohttp import web
+
+    sessions: list[int] = []
+
+    async def sendtx(request: web.Request) -> web.Response:
+        await request.read()
+        return web.json_response({"code": 200, "tx_hash": "0x1", "predicted_execution_time_ms": 1})
+
+    async def nextnonce(request: web.Request) -> web.Response:
+        return web.json_response({"code": 200, "nonce": 5})
+
+    app = web.Application()
+    app.router.add_post("/api/v1/sendTx", sendtx)
+    app.router.add_get("/api/v1/nextNonce", nextnonce)
+
+    async def go() -> None:
+        url, runner = await _start_app(app)
+        ad = _patch_guard(_exec(), monkeypatch, url)
+        try:
+            o = _order(nonce=None, coi=7)
+            await ad.submit_order(o)
+            sessions.append(id(ad._session))
+            await ad.cancel_order(o)
+            sessions.append(id(ad._session))
+        finally:
+            await ad.aclose()
+            await runner.cleanup()
+            assert ad._session is None
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        asyncio.run(go())
+        gc.collect()
+    assert sessions[0] == sessions[1] and sessions[0] != 0
+    texts = [str(w.message) for w in caught]
+    assert not any("Event loop is closed" in s for s in texts)
+    assert not any("Unclosed client session" in s for s in texts)
+    assert not any(issubclass(w.category, ResourceWarning) and "session" in str(w.message).lower()
+                   for w in caught)
+
+
+def test_dry_run_nonce_uses_local_counters_and_does_not_fetch() -> None:
+    rec = RecordingSigner()
+    ad = _exec(rec)
+
+    async def boom(*a, **k):  # type: ignore[no-untyped-def]
+        raise AssertionError("dry-run must not call the network")
+
+    ad._get = boom  # type: ignore[method-assign]
+    ad._send_tx = boom  # type: ignore[method-assign]
+
+    async def go() -> None:
+        o = _order(nonce=7, coi=42)
+        await ad.submit_order(o)
+        assert o.nonce == 7
+        await ad.cancel_order(o)
+        assert o.cancel_nonce == 8  # local trade-slot cursor advanced
+        ack = await ad.set_dead_man_switch(T0 + 360_000)
+        assert ack.deadline_ms == T0 + 360_000
+        # DMS slot starts at 0 and is independent of the trade slot
+        assert rec.calls[-1][1]["nonce"] == 0
+        assert rec.calls[-1][1]["api_key_index"] == 5
+
+    asyncio.run(go())
+    assert ad._nonce_next[4] == 9
+    assert ad._nonce_next[5] == 1

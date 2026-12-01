@@ -171,12 +171,16 @@ go test ./...
 go vet ./...
 go build -o /tmp/lighter-signer .
 
-# 3. Start on loopback TCP (preferred) *or* a unix socket. Keys from the environment only.
+# 3. Start ONE process with both key slots (trade index 4 + DMS index 5).
+#    Keys from the environment only; never log them. Indexes must be distinct
+#    and outside the reserved set 0-3 / 157 / 255.
 #    Copy trader_core/.env.example to trader_core/.env and fill real testnet secrets locally.
 set -a && source ../../trader_core/.env && set +a
 export LIGHTER_SIGNER_API_SK="$LIGHTER_TESTNET_API_SK"
+export LIGHTER_SIGNER_API_KEY_INDEX="${LIGHTER_TESTNET_API_KEY_INDEX:-4}"
+export LIGHTER_SIGNER_DMS_SK="$LIGHTER_TESTNET_DMS_SK"
+export LIGHTER_SIGNER_DMS_KEY_INDEX="${LIGHTER_TESTNET_DMS_KEY_INDEX:-5}"
 export LIGHTER_SIGNER_ACCOUNT_INDEX="$LIGHTER_TESTNET_ACCOUNT_INDEX"
-export LIGHTER_SIGNER_API_KEY_INDEX="$LIGHTER_TESTNET_API_KEY_INDEX"
 export LIGHTER_SIGNER_CHAIN_ID=300          # optional; anything but 300 (incl. 304 / 466324) is refused
 export LIGHTER_SIGNER_LISTEN=127.0.0.1:18080
 /tmp/lighter-signer
@@ -189,9 +193,13 @@ export LIGHTER_SIGNER_LISTEN=127.0.0.1:18080
 export LIGHTER_SIGNER_URL=http://127.0.0.1:18080
 ```
 
-A second process can be started for the DMS key (`LIGHTER_TESTNET_DMS_SK` / index 5) if you
-need the dead-man's switch signed by a different key slot; the smoke path uses
-`LocalHttpLighterSigner` for the order key when `LIGHTER_SIGNER_URL` is set.
+The single process holds both slots. Requests are routed by `api_key_index`.
+TxType 16 (cancel-all / scheduleCancel) is hard-refused on the trade slot; create/cancel
+order is hard-refused on the DMS slot (official error 71003). `CreateAuthToken` may be
+minted on either loaded slot (the official token is bound to that API key index); when
+the request omits `api_key_index` the trade slot is the default. The smoke path sends
+index 4 for phases 1/2/3 trading and index 5 for `--test-dms-kill` / scheduleCancel, via
+`LocalHttpLighterSigner` when `LIGHTER_SIGNER_URL` is set.
 
 ### Smoke on green-poke-1
 
@@ -204,16 +212,22 @@ uv sync
 uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --dry-run-sign
 uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --dry-run-sign --test-dms-kill
 
-# Dry-run signatures but pull *public* TESTNET books (no keys, no orders):
+# Dry-run signatures but pull *public* TESTNET books (no keys, no orders).
+# Arcus mid comes from the official public WS first-frame baseline (or GET /v1/bbo/{market}).
 uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --dry-run-sign --fetch-public-books
+# Optional Hyperliquid public mid (testnet allMids) in the same dry-run:
+uv run python scripts/run_testnet_smoke.py --venues arcus,lighter,hyperliquid --symbol BTC --q-usd 20 --dry-run-sign --fetch-public-books
 
-# LIVE (operator only). Start the Go signer first and export LIGHTER_SIGNER_URL.
-# Phase 2/3 far prices are taken from each venue's TESTNET book (Lighter RH orderBookOrders /
-# mark_price; Hyperliquid testnet allMids). Arcus public mid path is still TODO: VERIFY_FROM_DOCS.
+# LIVE (operator only). Start the dual-slot Go signer first and export LIGHTER_SIGNER_URL.
+# Phase 2/3 far prices are tick-aligned (buy floor / sell ceil) from each venue's TESTNET book
+# (Lighter RH orderBookOrders; Arcus WS baseline or official BBO; Hyperliquid testnet allMids).
+# Never a mainnet fallback.
 uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --phase 1
 uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --phase 2
 uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --phase 2 --test-dms-kill
 uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --phase 3
+uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --phase all --test-dms-kill
 ```
 
-`--test-dms-kill` wait is still **window + 5 s** (Lighter default 365 s), not a hard 65 s.
+`--test-dms-kill` wait is still **window + 5 s** (Arcus/HL default 65 s, Lighter default 365 s), not a hard 65 s on Lighter.
+`--dry-run-sign` does not load `.env`.

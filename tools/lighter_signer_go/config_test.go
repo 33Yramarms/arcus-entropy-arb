@@ -31,13 +31,19 @@ func TestValidateChainIDLockedTo300(t *testing.T) {
 
 func TestLoadConfigRefusesMainnetChainAndReservedIndex(t *testing.T) {
 	base := map[string]string{
-		"LIGHTER_SIGNER_API_SK":         "00", // format checked later by NewTxClient; loadConfig only requires non-empty
-		"LIGHTER_SIGNER_ACCOUNT_INDEX":  "1",
-		"LIGHTER_SIGNER_API_KEY_INDEX":  "4",
-		"LIGHTER_SIGNER_LISTEN":         "127.0.0.1:18080",
+		"LIGHTER_SIGNER_API_SK":        "00", // format checked later by NewTxClient; loadConfig only requires non-empty
+		"LIGHTER_SIGNER_DMS_SK":        "01",
+		"LIGHTER_SIGNER_ACCOUNT_INDEX": "1",
+		"LIGHTER_SIGNER_API_KEY_INDEX": "4",
+		"LIGHTER_SIGNER_DMS_KEY_INDEX": "5",
+		"LIGHTER_SIGNER_LISTEN":        "127.0.0.1:18080",
 	}
-	if _, err := loadConfig(base); err != nil {
+	cfg, err := loadConfig(base)
+	if err != nil {
 		t.Fatalf("valid cfg: %v", err)
+	}
+	if cfg.TradeIndex != 4 || cfg.DMSIndex != 5 {
+		t.Fatalf("slots: trade=%d dms=%d", cfg.TradeIndex, cfg.DMSIndex)
 	}
 	for _, chain := range []string{"304", "466324", "1"} {
 		env := clone(base)
@@ -50,8 +56,23 @@ func TestLoadConfigRefusesMainnetChainAndReservedIndex(t *testing.T) {
 		env := clone(base)
 		env["LIGHTER_SIGNER_API_KEY_INDEX"] = idx
 		if _, err := loadConfig(env); err == nil {
-			t.Fatalf("index %s should be refused", idx)
+			t.Fatalf("trade index %s should be refused", idx)
 		}
+		env = clone(base)
+		env["LIGHTER_SIGNER_DMS_KEY_INDEX"] = idx
+		if _, err := loadConfig(env); err == nil {
+			t.Fatalf("DMS index %s should be refused", idx)
+		}
+	}
+	same := clone(base)
+	same["LIGHTER_SIGNER_DMS_KEY_INDEX"] = "4"
+	if _, err := loadConfig(same); err == nil {
+		t.Fatal("identical trade/DMS indexes should be refused")
+	}
+	missing := clone(base)
+	delete(missing, "LIGHTER_SIGNER_DMS_SK")
+	if _, err := loadConfig(missing); err == nil {
+		t.Fatal("missing DMS key should be refused")
 	}
 	env := clone(base)
 	env["LIGHTER_SIGNER_LISTEN"] = "0.0.0.0:18080"

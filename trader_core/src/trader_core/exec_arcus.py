@@ -20,7 +20,7 @@ from urllib.parse import urlencode
 from nacl.signing import SigningKey
 
 from trader_core.clock import Clock
-from trader_core.dec import ZERO
+from trader_core.dec import ZERO, loads as dec_loads
 from trader_core.exec_base import (BusinessRejectError, DeadManAck, EnvironmentGuard, ExecutionError,
                                    QueryResult, VenueBalance, VenuePosition, make_error)
 from trader_core.models import Side, VenueId
@@ -360,4 +360,86 @@ def _parse_arcus_ws(frame: Mapping[str, Any]) -> list[ExchangeEvent]:
     return evs
 
 
-__all__ = ["TESTNET_REST", "TESTNET_WS", "ArcusExecution", "arcus_scheme1_bytes", "arcus_scheme2_bytes"]
+
+def fetch_public_json(url: str, *, guard: EnvironmentGuard, timeout_s: int = 10) -> Any:
+    """Unauthenticated GET of a documented Arcus *testnet* URL. Never a mainnet host."""
+    from urllib.request import Request, urlopen
+    guard.check_endpoint(VenueId.ARCUS, url)
+    req = Request(url, method="GET", headers={"User-Agent": "trader-core-testnet-smoke"})
+    with urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 — host already EnvironmentGuard-checked
+        raw = resp.read()
+    return dec_loads(raw) if raw else {}
+
+
+def parse_bbo_mid(body: Mapping[str, Any]) -> Decimal:
+    """Book mid from official GET /v1/bbo/{market}: (bestBid.price + bestAsk.price) / 2."""
+    bid_row, ask_row = body.get("bestBid"), body.get("bestAsk")
+    if not isinstance(bid_row, Mapping) or not isinstance(ask_row, Mapping):
+        raise ExecutionError(VenueId.ARCUS, "official BBO is missing bestBid or bestAsk")
+    bid, ask = Decimal(str(bid_row["price"])), Decimal(str(ask_row["price"]))
+    if bid <= ZERO or ask <= ZERO:
+        raise ExecutionError(VenueId.ARCUS, "official BBO has a non-positive bid or ask")
+    return (bid + ask) / 2
+
+
+def parse_book_mid_from_levels(contents: Mapping[str, Any]) -> Decimal:
+    """Book mid from official L2 / WS baseline contents: bids/asks as [price, size] strings."""
+    bids, asks = contents.get("bids") or [], contents.get("asks") or []
+    if not bids or not asks:
+        raise ExecutionError(VenueId.ARCUS, "baseline book is missing bids or asks")
+    bid = Decimal(str(bids[0][0]))
+    ask = Decimal(str(asks[0][0]))
+    if bid <= ZERO or ask <= ZERO:
+        raise ExecutionError(VenueId.ARCUS, "baseline book has a non-positive bid or ask")
+    return (bid + ask) / 2
+
+
+def fetch_markets(guard: EnvironmentGuard, rest_url: str = TESTNET_REST,
+                  market: str | None = "BTC-USD", timeout_s: int = 10) -> Any:
+    """GET official /v1/markets (optionally ?market=). Testnet host only."""
+    url = rest_url.rstrip("/") + "/v1/markets"
+    if market:
+        url = url + "?" + urlencode({"market": market})
+    return fetch_public_json(url, guard=guard, timeout_s=timeout_s)
+
+
+def fetch_bbo_mid(guard: EnvironmentGuard, rest_url: str = TESTNET_REST,
+                  market: str = "BTC-USD", timeout_s: int = 10) -> Decimal:
+    """Official documented public mid: GET /v1/bbo/{market} on the testnet host."""
+    url = rest_url.rstrip("/") + "/v1/bbo/" + market
+    return parse_bbo_mid(fetch_public_json(url, guard=guard, timeout_s=timeout_s))
+
+
+def fetch_ws_baseline_mid(guard: EnvironmentGuard, ws_url: str = TESTNET_WS,
+                          market: str = "BTC-USD", *, n_levels: int = 5,
+                          timeout_s: int = 10) -> Decimal:
+    """First ``subscribed`` baseline on the official public testnet WS (no auth)."""
+    import asyncio
+    import websockets
+
+    guard.check_endpoint(VenueId.ARCUS, ws_url)
+    sub = {"type": "subscribe", "channel": "l2OrderbookUpdates", "id": market, "nLevels": n_levels}
+
+    async def _once() -> Decimal:
+        async with websockets.connect(ws_url, open_timeout=timeout_s, close_timeout=5) as ws:
+            await ws.send(json.dumps(sub, separators=(",", ":"), ensure_ascii=True))
+            for _ in range(8):
+                raw = await asyncio.wait_for(ws.recv(), timeout=timeout_s)
+                if isinstance(raw, (bytes, bytearray)):
+                    raw = raw.decode("utf-8")
+                frame = dec_loads(raw) if isinstance(raw, str) else raw
+                if not isinstance(frame, Mapping):
+                    continue
+                typ, ch = frame.get("type"), frame.get("channel")
+                if typ == "subscribed" and ch in ("l2OrderbookUpdates", "l2Orderbook"):
+                    return parse_book_mid_from_levels(frame.get("contents") or {})
+                if typ == "error":
+                    raise ExecutionError(VenueId.ARCUS, f"public WS error: {frame}")
+        raise ExecutionError(VenueId.ARCUS, "no baseline orderbook frame on the official public WS")
+
+    return asyncio.run(_once())
+
+
+__all__ = ["TESTNET_REST", "TESTNET_WS", "ArcusExecution", "arcus_scheme1_bytes", "arcus_scheme2_bytes",
+           "fetch_bbo_mid", "fetch_markets", "fetch_public_json", "fetch_ws_baseline_mid",
+           "parse_bbo_mid", "parse_book_mid_from_levels"]

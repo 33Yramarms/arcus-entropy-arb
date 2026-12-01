@@ -32,9 +32,11 @@ func testService(t *testing.T) *signerService {
 	cfg := config{
 		Listen:       "127.0.0.1:0",
 		ChainID:      LockedChainID,
-		APIKeyHex:    testKeyHex(t),
+		TradeKeyHex:  testKeyHex(t),
+		TradeIndex:   4,
+		DMSKeyHex:    testKeyHex(t),
+		DMSIndex:     5,
 		AccountIndex: 1,
-		APIKeyIndex:  4,
 	}
 	svc, err := newService(cfg, log.New(io.Discard, "", 0))
 	if err != nil {
@@ -96,7 +98,7 @@ func TestSignCreateCancelCancelAllAndAuthToken(t *testing.T) {
 	all := postJSON(t, h, "/v1/sign/cancel-all", map[string]any{
 		"time_in_force": 1, "time": time.Now().Add(6 * time.Minute).UnixMilli(),
 		"cancel_all_market_index": 255, "nonce": int64(3),
-		"api_key_index": 4, "account_index": 1,
+		"api_key_index": 5, "account_index": 1,
 	})
 	if all.Code != 200 {
 		t.Fatalf("cancel-all: %d %s", all.Code, all.Body.String())
@@ -157,11 +159,54 @@ func TestHealthAndWrongIndex(t *testing.T) {
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"chainId":300`) {
 		t.Fatalf("health: %d %s", rec.Code, rec.Body.String())
 	}
+	if !strings.Contains(rec.Body.String(), `"tradeKeyIndex":4`) || !strings.Contains(rec.Body.String(), `"dmsKeyIndex":5`) {
+		t.Fatalf("health should report both slots: %s", rec.Body.String())
+	}
+	// index 6 is not a loaded slot
 	mismatch := postJSON(t, svc.routes(), "/v1/auth-token", map[string]any{
+		"deadline_unix": time.Now().Add(time.Hour).Unix(),
+		"api_key_index": 6, "account_index": 1,
+	})
+	if mismatch.Code == 200 {
+		t.Fatal("unloaded api_key_index should be refused")
+	}
+	// CreateAuthToken may use either loaded slot (default trade).
+	dmsAuth := postJSON(t, svc.routes(), "/v1/auth-token", map[string]any{
 		"deadline_unix": time.Now().Add(time.Hour).Unix(),
 		"api_key_index": 5, "account_index": 1,
 	})
-	if mismatch.Code == 200 {
-		t.Fatal("mismatched api_key_index should be refused")
+	if dmsAuth.Code != 200 {
+		t.Fatalf("auth on DMS slot should succeed: %d %s", dmsAuth.Code, dmsAuth.Body.String())
+	}
+}
+
+func TestSlotRoutingRejectsCrossUse(t *testing.T) {
+	svc := testService(t)
+	h := svc.routes()
+	// TxType 14/15 must not use the DMS slot
+	create := postJSON(t, h, "/v1/sign/create-order", map[string]any{
+		"market_index": 4096, "client_order_index": 1, "base_amount": 1, "price": 1,
+		"is_ask": 0, "order_type": 0, "time_in_force": 0, "reduce_only": 0,
+		"trigger_price": 0, "order_expiry": 0, "nonce": int64(1),
+		"api_key_index": 5, "account_index": 1,
+	})
+	if create.Code == 200 || !strings.Contains(create.Body.String(), "trade key slot") {
+		t.Fatalf("create on DMS slot should be refused: %d %s", create.Code, create.Body.String())
+	}
+	cancel := postJSON(t, h, "/v1/sign/cancel-order", map[string]any{
+		"market_index": 4096, "order_index": 1, "nonce": int64(2),
+		"api_key_index": 5, "account_index": 1,
+	})
+	if cancel.Code == 200 || !strings.Contains(cancel.Body.String(), "trade key slot") {
+		t.Fatalf("cancel on DMS slot should be refused: %d %s", cancel.Code, cancel.Body.String())
+	}
+	// TxType 16 must not use the trade slot
+	all := postJSON(t, h, "/v1/sign/cancel-all", map[string]any{
+		"time_in_force": 1, "time": time.Now().Add(6 * time.Minute).UnixMilli(),
+		"cancel_all_market_index": 255, "nonce": int64(3),
+		"api_key_index": 4, "account_index": 1,
+	})
+	if all.Code == 200 || !strings.Contains(all.Body.String(), "DMS key slot") {
+		t.Fatalf("cancel-all on trade slot should be refused: %d %s", all.Code, all.Body.String())
 	}
 }

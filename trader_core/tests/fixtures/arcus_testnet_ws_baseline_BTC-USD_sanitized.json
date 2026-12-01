@@ -1,0 +1,23 @@
+{
+  "_source": "wss://api.testnet.arcus.xyz/v1/ws first subscribed frame, channel l2OrderbookUpdates, id BTC-USD",
+  "type": "subscribed",
+  "channel": "l2OrderbookUpdates",
+  "id": "BTC-USD",
+  "contents": {
+    "bids": [
+      [
+        "60400.0",
+        "0.0005"
+      ]
+    ],
+    "asks": [
+      [
+        "60600.0",
+        "0.0005"
+      ]
+    ],
+    "lastSequenceId": 1,
+    "globalSequenceId": 1,
+    "timestamp": 0
+  }
+}

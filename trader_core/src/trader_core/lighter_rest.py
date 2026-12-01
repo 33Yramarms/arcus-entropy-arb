@@ -1,0 +1,330 @@
+"""Sans-I/O parsers for official Lighter REST account / order / trade / order-book bodies (Sprint 5C).
+
+No network, no clock, no key material. Every numeric quantity goes through ``Decimal(str(...))``.
+Field names and status enums are taken from the official OpenAPI extract snapshotted in
+``docs_snapshot/lighter_openapi_account_orders_extract_20261202.txt`` and
+``docs_snapshot/sprint5c_doc_conclusions_20261202.md``. Unknown fields are ignored; unknown
+status strings map to ``UNKNOWN_RECONCILING``. This module never reads the unofficial-as-input last-trade field from the public book body.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any, Mapping
+
+from trader_core.dec import ZERO, require_decimal
+from trader_core.models import VenueId
+from trader_core.oms import FillReport, OrderStatus, VenueOrderState
+
+# Official OpenAPI Order.status enum (lighter-python openapi.json, verified 2026-12-02).
+_OPEN_STATUSES = frozenset({"in-progress", "pending", "open"})
+_CANCELED_STATUSES = frozenset({
+    "canceled", "canceled-post-only", "canceled-reduce-only", "canceled-position-not-allowed",
+    "canceled-margin-not-allowed", "canceled-too-much-slippage", "canceled-not-enough-liquidity",
+    "canceled-self-trade", "canceled-oco", "canceled-child", "canceled-liquidation",
+    "canceled-invalid-balance",
+})
+_EXPIRED_STATUSES = frozenset({"canceled-expired"})
+_FILLED_STATUSES = frozenset({"filled"})
+
+
+def _as_mapping(body: Any, what: str) -> Mapping[str, Any]:
+    if not isinstance(body, Mapping):
+        raise ValueError(f"{what}: expected an object, got {type(body).__name__}")
+    return body
+
+
+def _dec(value: Any, name: str, *, default: Decimal | None = None) -> Decimal:
+    if value is None:
+        if default is not None:
+            return default
+        raise ValueError(f"{name} is missing")
+    out = Decimal(str(value))
+    require_decimal(name, out)
+    return out
+
+
+def _int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        # str digits allowed; refuse bool (bool is a subclass of int)
+        if isinstance(value, str) and value.lstrip("-").isdigit():
+            return int(value)
+        raise ValueError(f"{name} is not an int: {value!r}")
+    return int(value)
+
+
+def map_order_status(status: str, filled_qty: Decimal) -> OrderStatus:
+    """Map an official ``Order.status`` string onto the OMS ``OrderStatus``."""
+    st = str(status).strip().lower()
+    if st in _FILLED_STATUSES:
+        return OrderStatus.FILLED
+    if st in _EXPIRED_STATUSES:
+        return OrderStatus.EXPIRED
+    if st in _CANCELED_STATUSES:
+        return OrderStatus.CANCELED
+    if st in _OPEN_STATUSES:
+        return OrderStatus.PARTIALLY_FILLED if filled_qty > ZERO else OrderStatus.ACKED
+    return OrderStatus.UNKNOWN_RECONCILING
+
+
+def parse_account(body: Any) -> Mapping[str, Any]:
+    """Return the first ``DetailedAccount`` in an official ``DetailedAccounts`` body."""
+    doc = _as_mapping(body, "account")
+    accounts = doc.get("accounts")
+    if isinstance(accounts, list) and accounts:
+        first = accounts[0]
+        if not isinstance(first, Mapping):
+            raise ValueError("account.accounts[0] is not an object")
+        return first
+    # some gateways may return the account object directly
+    if "available_balance" in doc or "collateral" in doc or "positions" in doc:
+        return doc
+    raise ValueError("account body has no accounts[]")
+
+
+def parse_positions(body: Any) -> tuple[dict[str, Any], ...]:
+    """Sans-I/O position rows: ``native_symbol``, ``qty`` (signed Decimal), ``entry_price``.
+
+    Official ``AccountPosition.sign`` is an int32 whose sign convention is not written in the
+    snapshotted prose. We accept only -1, 0, 1 and set ``qty = Decimal(sign) * Decimal(position)``.
+    # TODO: VERIFY_FROM_DOCS if official docs later spell a different convention.
+    """
+    acct = parse_account(body)
+    out: list[dict[str, Any]] = []
+    for row in acct.get("positions") or []:
+        if not isinstance(row, Mapping):
+            continue
+        symbol = str(row.get("symbol") or "")
+        if not symbol:
+            continue
+        sign = _int(row.get("sign", 0), "sign")
+        if sign not in (-1, 0, 1):
+            raise ValueError(f"AccountPosition.sign={sign!r} is not in {{-1,0,1}} (TODO: VERIFY_FROM_DOCS)")
+        qty = Decimal(sign) * _dec(row.get("position", "0"), "position")
+        entry_raw = row.get("avg_entry_price")
+        entry = _dec(entry_raw, "avg_entry_price") if entry_raw not in (None, "") else None
+        if entry is not None and entry <= ZERO:
+            entry = None
+        out.append({"native_symbol": symbol, "qty": qty, "entry_price": entry,
+                    "market_id": row.get("market_id")})
+    return tuple(out)
+
+
+def parse_balances(body: Any) -> tuple[dict[str, Any], ...]:
+    """Sans-I/O balances from ``assets[]``, or account-level collateral when assets are absent."""
+    acct = parse_account(body)
+    assets = acct.get("assets") or []
+    out: list[dict[str, Any]] = []
+    if isinstance(assets, list) and assets:
+        for row in assets:
+            if not isinstance(row, Mapping):
+                continue
+            symbol = str(row.get("symbol") or "")
+            if not symbol:
+                continue
+            total = _dec(row.get("balance", "0"), "balance")
+            locked = _dec(row.get("locked_balance", "0"), "locked_balance", default=ZERO)
+            available = total - locked
+            out.append({"asset": symbol, "total": total, "available": available})
+        return tuple(out)
+    # TODO: VERIFY_FROM_DOCS token code when only account-level collateral/available_balance exist.
+    if "collateral" in acct or "available_balance" in acct:
+        total = _dec(acct.get("collateral", "0"), "collateral")
+        available = _dec(acct.get("available_balance", "0"), "available_balance")
+        return ({"asset": "collateral", "total": total, "available": available},)
+    return ()
+
+
+def _order_filled_qty(row: Mapping[str, Any]) -> Decimal:
+    if row.get("filled_base_amount") not in (None, ""):
+        return _dec(row["filled_base_amount"], "filled_base_amount")
+    initial = _dec(row.get("initial_base_amount", "0"), "initial_base_amount", default=ZERO)
+    remaining = _dec(row.get("remaining_base_amount", "0"), "remaining_base_amount", default=ZERO)
+    return initial - remaining
+
+
+def parse_order(row: Any, *, query_id: str | None = None) -> VenueOrderState:
+    doc = _as_mapping(row, "order")
+    filled = _order_filled_qty(doc)
+    status = map_order_status(str(doc.get("status") or ""), filled)
+    cid = query_id
+    if cid is None:
+        if doc.get("client_order_id") not in (None, ""):
+            cid = str(doc["client_order_id"])
+        elif doc.get("client_order_index") is not None:
+            cid = str(doc["client_order_index"])
+        else:
+            cid = str(doc.get("order_id") or "")
+    oid = doc.get("order_id")
+    return VenueOrderState(
+        client_order_id=cid,
+        status=status,
+        filled_qty=filled,
+        fills=(),
+        exchange_order_id=None if oid in (None, "") else str(oid),
+        reason=str(doc.get("status") or ""),
+    )
+
+
+def parse_orders(body: Any) -> tuple[VenueOrderState, ...]:
+    doc = _as_mapping(body, "orders")
+    rows = doc.get("orders")
+    if rows is None:
+        rows = [doc] if "order_index" in doc or "client_order_index" in doc else []
+    if not isinstance(rows, list):
+        raise ValueError("orders is not a list")
+    return tuple(parse_order(r) for r in rows if isinstance(r, Mapping))
+
+
+def find_order(body: Any, client_order_id: str) -> VenueOrderState | None:
+    """Match an official Order by ``client_order_id`` or ``client_order_index`` (string form)."""
+    want = str(client_order_id)
+    doc = _as_mapping(body, "orders")
+    rows = doc.get("orders")
+    if rows is None:
+        rows = [doc] if "order_index" in doc or "client_order_index" in doc else []
+    if not isinstance(rows, list):
+        raise ValueError("orders is not a list")
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        candidates = {str(row[k]) for k in ("client_order_id", "client_order_index", "order_id")
+                      if row.get(k) not in (None, "")}
+        if want in candidates:
+            return parse_order(row, query_id=want)
+    return None
+
+
+def parse_trades(body: Any, *, account_index: int | None = None) -> tuple[FillReport, ...]:
+    """Parse official ``Trades.trades[]``. Fee scale of integer ``taker_fee``/``maker_fee`` is
+    # TODO: VERIFY_FROM_DOCS — FillReport.fee_usd is Decimal 0; raw ints stay in no field (not used as qty/px).
+    """
+    doc = _as_mapping(body, "trades")
+    rows = doc.get("trades") or []
+    if not isinstance(rows, list):
+        raise ValueError("trades is not a list")
+    out: list[FillReport] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        tid = row.get("trade_id_str") or row.get("trade_id")
+        if tid is None:
+            continue
+        # Which side is "ours" when account_index is known: official ask_account_id / bid_account_id.
+        cid = None
+        is_maker = False
+        if account_index is not None:
+            if row.get("ask_account_id") == account_index or str(row.get("ask_account_id")) == str(account_index):
+                cid = row.get("ask_client_id_str") or row.get("ask_client_id")
+                is_maker = bool(row.get("is_maker_ask"))
+            elif row.get("bid_account_id") == account_index or str(row.get("bid_account_id")) == str(account_index):
+                cid = row.get("bid_client_id_str") or row.get("bid_client_id")
+                is_maker = not bool(row.get("is_maker_ask"))
+        if cid is None:
+            cid = row.get("ask_client_id_str") or row.get("bid_client_id_str") or row.get("ask_client_id") or row.get("bid_client_id") or tid
+        ts = 0
+        if row.get("timestamp") is not None:
+            ts = _int(row["timestamp"], "timestamp")
+        elif row.get("transaction_time") is not None:
+            ts = _int(row["transaction_time"], "transaction_time")
+        out.append(FillReport(
+            VenueId.LIGHTER, str(tid), str(cid),
+            _dec(row.get("size", "0"), "size"),
+            _dec(row.get("price", "0"), "price"),
+            ZERO,  # fee_usd; TODO: VERIFY_FROM_DOCS Trade.taker_fee integer scale
+            "maker" if is_maker else "taker",
+            ts,
+        ))
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class LighterMarketSpec:
+    symbol: str
+    market_id: int
+    price_decimals: int
+    size_decimals: int
+    min_base_amount: Decimal
+    min_quote_amount: Decimal
+    mark_price: Decimal | None
+    market_type: str
+    status: str
+
+
+def parse_order_book_details(body: Any) -> tuple[LighterMarketSpec, ...]:
+    """Public ``GET /api/v1/orderBookDetails`` → per-market precision and official ``mark_price``.
+
+    Intentionally ignores any last-trade field. Live RH testnet confirmed ``order_book_details[]``
+    with string ``mark_price`` / ``min_*`` and int ``market_id`` / ``*_decimals``.
+    """
+    doc = _as_mapping(body, "orderBookDetails")
+    rows = doc.get("order_book_details") or []
+    if not isinstance(rows, list):
+        raise ValueError("order_book_details is not a list")
+    out: list[LighterMarketSpec] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        symbol = str(row.get("symbol") or "")
+        if not symbol or row.get("market_id") is None:
+            continue
+        mark = row.get("mark_price")
+        out.append(LighterMarketSpec(
+            symbol=symbol,
+            market_id=_int(row["market_id"], "market_id"),
+            price_decimals=_int(row.get("price_decimals", 0), "price_decimals"),
+            size_decimals=_int(row.get("size_decimals", 0), "size_decimals"),
+            min_base_amount=_dec(row.get("min_base_amount", "0"), "min_base_amount"),
+            min_quote_amount=_dec(row.get("min_quote_amount", "0"), "min_quote_amount"),
+            mark_price=_dec(mark, "mark_price") if mark not in (None, "") else None,
+            market_type=str(row.get("market_type") or ""),
+            status=str(row.get("status") or ""),
+        ))
+    return tuple(out)
+
+
+def market_spec_for_symbol(specs: tuple[LighterMarketSpec, ...], symbol: str) -> LighterMarketSpec:
+    want = symbol.strip().upper()
+    for s in specs:
+        if s.symbol.upper() == want and s.market_type in ("perp", "") and s.status in ("active", ""):
+            return s
+    for s in specs:
+        if s.symbol.upper() == want:
+            return s
+    raise KeyError(f"no Lighter market in orderBookDetails for {symbol!r}")
+
+
+def parse_order_book_top(body: Any) -> tuple[Decimal | None, Decimal | None]:
+    """Best bid / best ask from official public ``GET /api/v1/orderBookOrders`` (prices are strings)."""
+    doc = _as_mapping(body, "orderBookOrders")
+    bids = doc.get("bids") or []
+    asks = doc.get("asks") or []
+    best_bid = best_ask = None
+    if isinstance(bids, list) and bids and isinstance(bids[0], Mapping) and bids[0].get("price") is not None:
+        best_bid = _dec(bids[0]["price"], "bids[0].price")
+    if isinstance(asks, list) and asks and isinstance(asks[0], Mapping) and asks[0].get("price") is not None:
+        best_ask = _dec(asks[0]["price"], "asks[0].price")
+    return best_bid, best_ask
+
+
+def mid_from_top(best_bid: Decimal | None, best_ask: Decimal | None) -> Decimal | None:
+    if best_bid is not None and best_ask is not None:
+        return (best_bid + best_ask) / Decimal(2)
+    return best_bid if best_bid is not None else best_ask
+
+
+def parse_next_nonce(body: Any) -> int | None:
+    doc = _as_mapping(body, "nextNonce")
+    nxt = doc.get("next_nonce")
+    if nxt is None:
+        return None
+    try:
+        return _int(nxt, "next_nonce")
+    except ValueError:
+        return None
+
+
+__all__ = ["LighterMarketSpec", "find_order", "map_order_status", "market_spec_for_symbol",
+           "mid_from_top", "parse_account", "parse_balances", "parse_next_nonce", "parse_order",
+           "parse_order_book_details", "parse_order_book_top", "parse_orders", "parse_positions",
+           "parse_trades"]

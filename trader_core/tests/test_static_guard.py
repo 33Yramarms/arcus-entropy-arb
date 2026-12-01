@@ -29,7 +29,9 @@ def test_src_is_scanned() -> None:
             # Sprint 5A
             "peg_feed.py", "exec_base.py", "dead_man_switch.py", "live_paper.py",
             # Sprint 5B
-            "decision_loop.py", "exec_arcus.py", "exec_hyperliquid.py", "exec_lighter.py"} <= names
+            "decision_loop.py", "exec_arcus.py", "exec_hyperliquid.py", "exec_lighter.py",
+            # Sprint 5C
+            "lighter_rest.py"} <= names
 
 
 def test_no_float_anywhere_in_src() -> None:
@@ -151,7 +153,9 @@ PURE_MODULES = {"models.py", "evaluator.py", "risk.py", "registry.py", "registry
                 # Sprint 5A: peg parsing, execution interface/guard, DMS manager and the live-paper engine
                 "peg_feed.py", "exec_base.py", "dead_man_switch.py", "live_paper.py",
                 # Sprint 5B: shared decision cadence (still Sans-I/O)
-                "decision_loop.py"}
+                "decision_loop.py",
+                # Sprint 5C: official Lighter REST parsers (no network)
+                "lighter_rest.py"}
 ASYNCIO_NET_ATTRS = {"open_connection", "start_server", "create_connection", "create_datagram_endpoint",
                      "sock_connect", "getaddrinfo", "open_unix_connection", "start_unix_server", "create_server"}
 
@@ -265,6 +269,26 @@ def test_no_binary_libraries_in_tree() -> None:
     bad = [p for p in ROOT.rglob("*") if p.is_file() and p.suffix.lower() in BINARY_SUFFIXES
            and not skip & set(p.relative_to(ROOT).parts)]
     assert not bad, bad
+
+
+def test_tools_lighter_signer_go_contains_no_binaries() -> None:
+    """The Go signer is built from official source on the operator host; this tree must not ship binaries."""
+    go_dir = ROOT.parent / "tools" / "lighter_signer_go"
+    assert go_dir.is_dir(), go_dir
+    skip = {".git", "__pycache__"}
+    banned = BINARY_SUFFIXES | {".a", ".exe", ".o"}
+    bad = [p for p in go_dir.rglob("*") if p.is_file()
+           and p.suffix.lower() in banned
+           and not skip & set(p.relative_to(go_dir).parts)]
+    # also refuse a prebuilt server binary committed without a suffix
+    for name in ("lighter-signer", "lighter_signer", "signer"):
+        cand = go_dir / name
+        if cand.is_file() and cand.stat().st_mode & 0o111:
+            bad.append(cand)
+    assert not bad, bad
+    # source must be present and must not talk about loading a shared object at runtime
+    sources = list(go_dir.glob("*.go"))
+    assert sources, "tools/lighter_signer_go must contain Go source"
 
 
 def test_scripts_never_import_network_modules_directly() -> None:

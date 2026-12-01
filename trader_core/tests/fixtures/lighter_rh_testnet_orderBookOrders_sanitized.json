@@ -1,0 +1,19 @@
+{
+  "_source": "https://api.rh-testnet.lighter.xyz/api/v1/orderBookOrders",
+  "_note": "Sanitized shape-only fixture from a public GET (ETH market_id 4095). Account indexes and sizes are replaced; field names and types match the live body (prices as strings).",
+  "code": 200,
+  "total_asks": 1,
+  "total_bids": 1,
+  "asks": [
+    {
+      "remaining_base_amount": "1.0000",
+      "price": "60500.0"
+    }
+  ],
+  "bids": [
+    {
+      "remaining_base_amount": "1.0000",
+      "price": "60400.0"
+    }
+  ]
+}

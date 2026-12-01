@@ -37,6 +37,7 @@ def test_dry_run_sign_exits_zero_without_env(tmp_path: Path, capsys: pytest.Capt
     assert rc == 0
     out = capsys.readouterr().out
     assert "dry_run=True" in out and "ok" in out
+    assert "market_id=4096" in out  # RH testnet BTC, not hardcoded mainnet 1
     assert "365" in out or "wait_ms=365000" in out
     assert "NOT a hard 65 s" in out or "not a hard" in out.lower() or "NOT a hard-coded 65" in out or "NOT a hard 65" in out
 

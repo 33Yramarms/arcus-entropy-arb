@@ -1,0 +1,97 @@
+"""Sans-I/O parsers for official Lighter REST bodies (Sprint 5C)."""
+from __future__ import annotations
+
+import json
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from trader_core.lighter_rest import (find_order, map_order_status, market_spec_for_symbol, mid_from_top,
+                                      parse_balances, parse_next_nonce, parse_order_book_details,
+                                      parse_order_book_top, parse_orders, parse_positions, parse_trades)
+from trader_core.oms import OrderStatus
+
+D = Decimal
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+def test_order_book_details_fixture_yields_rh_testnet_market_ids() -> None:
+    body = json.loads((FIXTURES / "lighter_rh_testnet_orderBookDetails_sanitized.json").read_text())
+    specs = parse_order_book_details(body)
+    btc = market_spec_for_symbol(specs, "BTC")
+    assert btc.market_id == 4096 and btc.size_decimals == 5 and btc.price_decimals == 1
+    assert btc.mark_price == D("60464.9")
+    assert btc.min_quote_amount == D("10.000000")
+    eth = market_spec_for_symbol(specs, "ETH")
+    assert eth.market_id == 4095
+
+
+def test_order_book_top_mid_from_sanitized_fixture() -> None:
+    body = json.loads((FIXTURES / "lighter_rh_testnet_orderBookOrders_sanitized.json").read_text())
+    bid, ask = parse_order_book_top(body)
+    assert bid == D("60400.0") and ask == D("60500.0")
+    assert mid_from_top(bid, ask) == D("60450.0")
+
+
+def test_positions_sign_and_balances_from_assets() -> None:
+    body = {"code": 200, "total": 1, "next_cursor": "", "accounts": [{
+        "available_balance": "80", "collateral": "100",
+        "assets": [{"symbol": "USDC", "balance": "100", "locked_balance": "20"}],
+        "positions": [{"symbol": "ETH", "sign": 1, "position": "0.50", "avg_entry_price": "1600.00"}],
+    }]}
+    poss = parse_positions(body)
+    bals = parse_balances(body)
+    assert poss[0]["qty"] == D("0.50") and poss[0]["entry_price"] == D("1600.00")
+    assert bals[0]["asset"] == "USDC" and bals[0]["available"] == D("80")
+
+
+def test_position_sign_refused_if_not_unit() -> None:
+    body = {"accounts": [{"positions": [{"symbol": "ETH", "sign": 2, "position": "1"}]}]}
+    with pytest.raises(ValueError, match="sign"):
+        parse_positions(body)
+
+
+def test_balances_fallback_label_when_assets_missing() -> None:
+    body = {"accounts": [{"available_balance": "7", "collateral": "9"}]}
+    bals = parse_balances(body)
+    assert bals[0]["asset"] == "collateral" and bals[0]["total"] == D("9") and bals[0]["available"] == D("7")
+
+
+def test_find_order_and_status_mapping() -> None:
+    body = {"code": 200, "orders": [
+        {"client_order_index": 7, "client_order_id": "cid-7", "order_id": "oid-7",
+         "filled_base_amount": "0", "status": "open"},
+        {"client_order_index": 8, "order_id": "oid-8", "filled_base_amount": "0.2",
+         "initial_base_amount": "1", "remaining_base_amount": "0.8", "status": "open"},
+        {"client_order_index": 9, "order_id": "oid-9", "filled_base_amount": "1", "status": "canceled-expired"},
+    ]}
+    open_ = find_order(body, "cid-7")
+    assert open_ is not None and open_.status is OrderStatus.ACKED
+    part = find_order(body, "8")
+    assert part is not None and part.status is OrderStatus.PARTIALLY_FILLED and part.filled_qty == D("0.2")
+    exp = find_order(body, "9")
+    assert exp is not None and exp.status is OrderStatus.EXPIRED
+    assert find_order(body, "missing") is None
+    assert map_order_status("canceled-self-trade", D(0)) is OrderStatus.CANCELED
+    assert map_order_status("mystery", D(0)) is OrderStatus.UNKNOWN_RECONCILING
+    assert len(parse_orders(body)) == 3
+
+
+def test_parse_trades_size_price_are_decimals_fee_unscaled() -> None:
+    body = {"code": 200, "trades": [{
+        "trade_id": 1, "trade_id_str": "1", "size": "0.001", "price": "60464.9",
+        "ask_account_id": 3, "bid_account_id": 9, "is_maker_ask": True,
+        "ask_client_id": 42, "ask_client_id_str": "42", "timestamp": 1000,
+        "taker_fee": 50, "maker_fee": 10,
+    }]}
+    fills = parse_trades(body, account_index=3)
+    assert len(fills) == 1
+    assert fills[0].qty == D("0.001") and fills[0].price == D("60464.9")
+    assert fills[0].fee_usd == D(0)  # integer scale is TODO: VERIFY_FROM_DOCS
+    assert fills[0].liquidity == "maker" and fills[0].client_order_id == "42"
+
+
+def test_next_nonce() -> None:
+    assert parse_next_nonce({"next_nonce": "17"}) == 17
+    assert parse_next_nonce({"code": 200}) is None

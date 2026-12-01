@@ -1,0 +1,56 @@
+{
+  "_source": "https://api.rh-testnet.lighter.xyz/api/v1/orderBookDetails",
+  "_fetched_at_utc": "2026-12-01T20:57:47Z",
+  "_note": "Sanitized public fixture. last_trade_price and daily_* volume fields omitted on purpose (never used as inputs). Numeric prices stored as strings.",
+  "code": 200,
+  "order_book_details": [
+    {
+      "price_decimals": 2,
+      "supported_price_decimals": 2,
+      "min_base_amount": "0.0050",
+      "symbol": "ETH",
+      "market_id": 4095,
+      "supported_quote_decimals": 6,
+      "is_frozen": false,
+      "supported_size_decimals": 4,
+      "status": "active",
+      "market_type": "perp",
+      "index_price": "1685.17",
+      "mark_price": "1684.61",
+      "size_decimals": 4,
+      "min_quote_amount": "10.000000"
+    },
+    {
+      "price_decimals": 1,
+      "supported_price_decimals": 1,
+      "min_base_amount": "0.00020",
+      "symbol": "BTC",
+      "market_id": 4096,
+      "supported_quote_decimals": 6,
+      "is_frozen": false,
+      "supported_size_decimals": 5,
+      "status": "active",
+      "market_type": "perp",
+      "index_price": "60478.3",
+      "mark_price": "60464.9",
+      "size_decimals": 5,
+      "min_quote_amount": "10.000000"
+    },
+    {
+      "price_decimals": 3,
+      "supported_price_decimals": 3,
+      "min_base_amount": "0.050",
+      "symbol": "SOL",
+      "market_id": 4097,
+      "supported_quote_decimals": 6,
+      "is_frozen": false,
+      "supported_size_decimals": 3,
+      "status": "active",
+      "market_type": "perp",
+      "index_price": "73.530",
+      "mark_price": "73.530",
+      "size_decimals": 3,
+      "min_quote_amount": "10.000000"
+    }
+  ]
+}

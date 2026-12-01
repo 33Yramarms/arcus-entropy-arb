@@ -37,8 +37,11 @@ mainnet hard lock and the log redaction filter. No network import, no key materi
 
 Sources (docs snapshots): Arcus ``api-reference_websocket.md`` (testnet ``api.testnet.arcus.xyz``); Hyperliquid
 ``hl_for-developers_api_websocket.md`` (testnet ``api.hyperliquid-testnet.xyz``); Lighter
-``developers_getting-started_environments.md`` (mainnet ``mainnet.zklighter.elliot.ai`` chain 304, testnet
-``api.testnet.lighter.xyz`` chain 300, Robinhood chain ``api.rh.lighter.xyz`` 466324).
+``developers_getting-started_environments.md`` and ``developers/robinhood-chain/overview.md`` (mainnet
+``mainnet.zklighter.elliot.ai`` chain 304, classic testnet ``api.testnet.lighter.xyz`` chain 300,
+RH testnet ``api.rh-testnet.lighter.xyz`` chain 300, RH mainnet ``api.rh.lighter.xyz`` /
+``wss://api.rh.lighter.xyz/stream`` chain 466324). Chain id 300 is shared by both Lighter testnets:
+adapters must bind ``(base_url, ws_url, chain_id)`` as a single :class:`DeploymentProfile`.
 """
 from __future__ import annotations
 
@@ -207,20 +210,88 @@ class EnvironmentViolation(RuntimeError):
 
 REQUIRED_ENV = "testnet"
 # Hard-coded mainnet deny list (a host is denied if it, or ANY parent domain of it, is listed).
+# Sprint 5C: ``api.rh.lighter.xyz`` was already listed in 5A/5B; the official RH mainnet WSS URL
+# ``wss://api.rh.lighter.xyz/stream`` is denied by that same host match and is listed explicitly below.
 MAINNET_DENIED_HOSTS: frozenset[str] = frozenset({
     "api.arcus.xyz",                       # Arcus mainnet REST / WS
     "api.hyperliquid.xyz", "hyperliquid.xyz",   # Hyperliquid mainnet (testnet is the separate hyperliquid-testnet.xyz)
     "mainnet.zklighter.elliot.ai", "zklighter.elliot.ai", "elliot.ai",   # Lighter mainnet REST / WS / explorer
-    "api.rh.lighter.xyz", "rh.lighter.xyz",     # Lighter on Robinhood Chain (separate production exchange)
+    "api.rh.lighter.xyz", "rh.lighter.xyz",     # Lighter on Robinhood Chain mainnet (REST + WSS stream)
+})
+MAINNET_DENIED_WSS: frozenset[str] = frozenset({
+    "wss://api.rh.lighter.xyz/stream",          # Sprint 5C explicit RH mainnet stream (host already denied)
 })
 MAINNET_DENIED_CHAIN_IDS: frozenset[int] = frozenset({304, 466324})       # Lighter mainnet, Lighter-on-Robinhood
 # Documented testnet hosts (positive allow list; anything else is refused too).
+# Official docs still list classic Lighter testnet AND Lighter RH testnet (both chain id 300).
 TESTNET_HOSTS: dict[VenueId, frozenset[str]] = {
     VenueId.ARCUS: frozenset({"api.testnet.arcus.xyz"}),
     VenueId.HYPERLIQUID: frozenset({"api.hyperliquid-testnet.xyz"}),
-    VenueId.LIGHTER: frozenset({"api.testnet.lighter.xyz"}),
+    VenueId.LIGHTER: frozenset({"api.rh-testnet.lighter.xyz", "api.testnet.lighter.xyz"}),
 }
 TESTNET_CHAIN_IDS: dict[VenueId, frozenset[int]] = {VenueId.LIGHTER: frozenset({300})}
+
+# Official api-keys.md: 0-3 reserved for Lighter apps; use 4-254 on classic Lighter.
+# Official Robinhood Chain overview: 157 is also reserved on RH; usable 4-156 or 158-254.
+# Official OpenAPI GET /api/v1/apikeys: 255 means "all keys" and is not a usable key index.
+# Applied as a hard rule for every Lighter profile (default is RH testnet).
+LIGHTER_RESERVED_API_KEY_INDEXES: frozenset[int] = frozenset({0, 1, 2, 3, 157, 255})
+LIGHTER_ALLOWED_API_KEY_INDEXES: frozenset[int] = frozenset(range(4, 157)) | frozenset(range(158, 255))
+
+
+@dataclass(frozen=True)
+class DeploymentProfile:
+    """A bound ``(rest_url, ws_url, chain_id)`` triple for one documented deployment.
+
+    Lighter classic testnet and Lighter RH testnet both use chain id 300; the URLs distinguish them.
+    """
+    name: str
+    venue: VenueId
+    rest_url: str
+    ws_url: str
+    chain_id: int | None = None
+
+
+# Official docs.lighter.xyz environments + robinhood-chain/overview (snapshotted 2026-12-02).
+LIGHTER_RH_TESTNET = DeploymentProfile(
+    "lighter_rh_testnet", VenueId.LIGHTER,
+    "https://api.rh-testnet.lighter.xyz",
+    "wss://api.rh-testnet.lighter.xyz/stream",
+    300,
+)
+LIGHTER_CLASSIC_TESTNET = DeploymentProfile(
+    "lighter_testnet", VenueId.LIGHTER,
+    "https://api.testnet.lighter.xyz",
+    "wss://api.testnet.lighter.xyz/stream",
+    300,
+)
+ARCUS_TESTNET = DeploymentProfile(
+    "arcus_testnet", VenueId.ARCUS,
+    "https://api.testnet.arcus.xyz",
+    "wss://api.testnet.arcus.xyz/v1/ws",
+    None,
+)
+HYPERLIQUID_TESTNET = DeploymentProfile(
+    "hyperliquid_testnet", VenueId.HYPERLIQUID,
+    "https://api.hyperliquid-testnet.xyz",
+    "wss://api.hyperliquid-testnet.xyz/ws",
+    None,
+)
+DEFAULT_LIGHTER_PROFILE = LIGHTER_RH_TESTNET
+DEPLOYMENT_PROFILES: tuple[DeploymentProfile, ...] = (
+    LIGHTER_RH_TESTNET, LIGHTER_CLASSIC_TESTNET, ARCUS_TESTNET, HYPERLIQUID_TESTNET,
+)
+DEPLOYMENT_PROFILES_BY_NAME: dict[str, DeploymentProfile] = {p.name: p for p in DEPLOYMENT_PROFILES}
+
+
+def validate_lighter_api_key_index(index: Any, *, name: str = "api_key_index") -> int:
+    """Refuse reserved Lighter API key indexes 0-3, 157 and 255; allow only 4-156 or 158-254."""
+    if not isinstance(index, int) or isinstance(index, bool) or index not in LIGHTER_ALLOWED_API_KEY_INDEXES:
+        raise EnvironmentViolation(
+            f"{name}={index!r} is not a usable Lighter API key index "
+            f"(allowed 4-156 or 158-254; reserved 0-3, 157, 255)"
+        )
+    return index
 ALLOWED_SCHEMES = frozenset({"https", "wss"})
 _HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
@@ -307,6 +378,41 @@ class EnvironmentGuard:
             self.check_endpoint(venue, u)
         if venue in TESTNET_CHAIN_IDS or chain_id is not None:
             self.check_chain_id(venue, chain_id)
+        rest = [u for u in endpoints if u.lower().startswith("https://")]
+        ws = [u for u in endpoints if u.lower().startswith("wss://")]
+        if rest and ws and venue is VenueId.LIGHTER:
+            self.check_bound_endpoints(venue, rest[0], ws[0], chain_id)
+
+    def check_deployment_profile(self, profile: DeploymentProfile) -> DeploymentProfile:
+        """Validate every field of a bound deployment profile."""
+        self.check_endpoint(profile.venue, profile.rest_url)
+        self.check_endpoint(profile.venue, profile.ws_url)
+        if profile.chain_id is not None:
+            self.check_chain_id(profile.venue, profile.chain_id)
+        return profile
+
+    def check_bound_endpoints(self, venue: VenueId, rest_url: str, ws_url: str,
+                              chain_id: int | None) -> DeploymentProfile:
+        """Refuse mixed URL pairs. Classic and RH Lighter testnets both use chain id 300."""
+        self.check_endpoint(venue, rest_url)
+        self.check_endpoint(venue, ws_url)
+        if chain_id is not None:
+            self.check_chain_id(venue, chain_id)
+        _, rest_host = normalise_host(rest_url)
+        _, ws_host = normalise_host(ws_url)
+        for p in DEPLOYMENT_PROFILES:
+            if p.venue is not venue:
+                continue
+            if normalise_host(p.rest_url)[1] != rest_host or normalise_host(p.ws_url)[1] != ws_host:
+                continue
+            if p.chain_id is not None and chain_id is not None and p.chain_id != chain_id:
+                continue
+            return p
+        raise EnvironmentViolation(
+            f"{venue.value} endpoints are not a single documented deployment profile "
+            f"(rest={rest_host}, ws={ws_host}, chain_id={chain_id}); "
+            "do not distinguish Lighter testnets by chain id 300 alone"
+        )
 
 
 # ============================================================================================ 4. log redaction
@@ -365,9 +471,12 @@ def install_redaction(logger: logging.Logger | None = None) -> RedactingFilter:
     return f
 
 
-__all__ = ["ALLOWED_SCHEMES", "MAINNET_DENIED_CHAIN_IDS", "MAINNET_DENIED_HOSTS", "RATE_LIMIT_CODES", "REDACTED",
+__all__ = ["ALLOWED_SCHEMES", "ARCUS_TESTNET", "DEFAULT_LIGHTER_PROFILE", "DEPLOYMENT_PROFILES",
+           "DEPLOYMENT_PROFILES_BY_NAME", "HYPERLIQUID_TESTNET", "LIGHTER_ALLOWED_API_KEY_INDEXES",
+           "LIGHTER_CLASSIC_TESTNET", "LIGHTER_RESERVED_API_KEY_INDEXES", "LIGHTER_RH_TESTNET",
+           "MAINNET_DENIED_CHAIN_IDS", "MAINNET_DENIED_HOSTS", "MAINNET_DENIED_WSS", "RATE_LIMIT_CODES", "REDACTED",
            "REQUIRED_ENV", "SENSITIVE_KEY_PATTERNS", "TESTNET_CHAIN_IDS", "TESTNET_HOSTS", "BusinessRejectError",
-           "DeadManAck", "EnvironmentGuard", "EnvironmentViolation", "ErrorCategory", "ExecutionAdapter",
-           "ExecutionError", "RateLimitError", "RedactingFilter", "RetryableNetworkError", "VenueBalance",
-           "VenuePosition", "classify_failure", "install_redaction", "is_mainnet_host", "make_error",
-           "normalise_host", "redact"]
+           "DeadManAck", "DeploymentProfile", "EnvironmentGuard", "EnvironmentViolation", "ErrorCategory",
+           "ExecutionAdapter", "ExecutionError", "RateLimitError", "RedactingFilter", "RetryableNetworkError",
+           "VenueBalance", "VenuePosition", "classify_failure", "install_redaction", "is_mainnet_host", "make_error",
+           "normalise_host", "redact", "validate_lighter_api_key_index"]

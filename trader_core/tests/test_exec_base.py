@@ -10,11 +10,14 @@ from decimal import Decimal
 import pytest
 
 from trader_core import live_transport as lt
-from trader_core.exec_base import (MAINNET_DENIED_CHAIN_IDS, REDACTED, BusinessRejectError, DeadManAck,
-                                   EnvironmentGuard, EnvironmentViolation, ErrorCategory, ExecutionAdapter,
-                                   ExecutionError, RateLimitError, RedactingFilter, RetryableNetworkError,
-                                   VenueBalance, VenuePosition, classify_failure, install_redaction, is_mainnet_host,
-                                   make_error, normalise_host, redact)
+from trader_core.exec_base import (DEFAULT_LIGHTER_PROFILE, LIGHTER_ALLOWED_API_KEY_INDEXES,
+                                   LIGHTER_CLASSIC_TESTNET, LIGHTER_RESERVED_API_KEY_INDEXES, LIGHTER_RH_TESTNET,
+                                   MAINNET_DENIED_CHAIN_IDS, MAINNET_DENIED_HOSTS, MAINNET_DENIED_WSS, REDACTED,
+                                   BusinessRejectError, DeadManAck, EnvironmentGuard, EnvironmentViolation,
+                                   ErrorCategory, ExecutionAdapter, ExecutionError, RateLimitError, RedactingFilter,
+                                   RetryableNetworkError, VenueBalance, VenuePosition, classify_failure,
+                                   install_redaction, is_mainnet_host, make_error, normalise_host, redact,
+                                   validate_lighter_api_key_index)
 from trader_core.models import VenueId
 from trader_core.oms import ExchangeGateway, QueryResult
 
@@ -137,11 +140,14 @@ def test_env_must_be_exactly_testnet() -> None:
     (A, "wss://api.testnet.arcus.xyz/v1/ws"), (A, "https://api.testnet.arcus.xyz/v1/orders"),
     (H, "https://api.hyperliquid-testnet.xyz/info"), (H, "wss://API.Hyperliquid-Testnet.XYZ:443/ws"),
     (L, "https://api.testnet.lighter.xyz/api/v1/nextNonce"), (L, "wss://api.testnet.lighter.xyz./stream"),
+    (L, "https://api.rh-testnet.lighter.xyz/api/v1/orderBookDetails"),
+    (L, "wss://api.rh-testnet.lighter.xyz/stream"),
 ])
 def test_documented_testnet_hosts_pass(venue: VenueId, url: str) -> None:
     assert EnvironmentGuard("testnet").check_endpoint(venue, url) in {"api.testnet.arcus.xyz",
                                                                        "api.hyperliquid-testnet.xyz",
-                                                                       "api.testnet.lighter.xyz"}
+                                                                       "api.testnet.lighter.xyz",
+                                                                       "api.rh-testnet.lighter.xyz"}
 
 
 MAINNET_TRICKS = [
@@ -159,6 +165,7 @@ MAINNET_TRICKS = [
     (L, "wss://MAINNET.zklighter.elliot.ai/stream"),
     (L, "https://foo.elliot.ai/"),
     (L, "https://api.rh.lighter.xyz/api/v1"),
+    (L, "wss://api.rh.lighter.xyz/stream"),                   # Sprint 5C explicit RH mainnet WSS
     (L, "https://mainnet.lighter.xyz/"),                      # any 'mainnet' label
 ]
 
@@ -246,6 +253,46 @@ def test_check_adapter() -> None:
     m.environment = "mainnet"
     with pytest.raises(EnvironmentViolation):
         g.check_adapter(m, ("https://api.testnet.lighter.xyz/",), 300)
+
+
+def test_default_lighter_profile_is_rh_testnet_and_classic_is_kept() -> None:
+    assert DEFAULT_LIGHTER_PROFILE is LIGHTER_RH_TESTNET
+    assert DEFAULT_LIGHTER_PROFILE.rest_url == "https://api.rh-testnet.lighter.xyz"
+    assert DEFAULT_LIGHTER_PROFILE.ws_url == "wss://api.rh-testnet.lighter.xyz/stream"
+    assert DEFAULT_LIGHTER_PROFILE.chain_id == 300
+    assert LIGHTER_CLASSIC_TESTNET.rest_url == "https://api.testnet.lighter.xyz"
+    assert LIGHTER_CLASSIC_TESTNET.chain_id == 300  # shared; URLs distinguish the profiles
+    g = EnvironmentGuard("testnet")
+    assert g.check_deployment_profile(LIGHTER_RH_TESTNET).name == "lighter_rh_testnet"
+    assert g.check_deployment_profile(LIGHTER_CLASSIC_TESTNET).name == "lighter_testnet"
+    bound = g.check_bound_endpoints(L, LIGHTER_RH_TESTNET.rest_url, LIGHTER_RH_TESTNET.ws_url, 300)
+    assert bound.name == "lighter_rh_testnet"
+    with pytest.raises(EnvironmentViolation, match="single documented deployment profile"):
+        g.check_bound_endpoints(L, LIGHTER_RH_TESTNET.rest_url, LIGHTER_CLASSIC_TESTNET.ws_url, 300)
+    # mixed pair also refused via check_adapter
+    with pytest.raises(EnvironmentViolation, match="single documented deployment profile"):
+        g.check_adapter(MockAdapter(), (LIGHTER_RH_TESTNET.rest_url, LIGHTER_CLASSIC_TESTNET.ws_url), 300)
+
+
+def test_rh_mainnet_wss_is_explicitly_denied() -> None:
+    assert "api.rh.lighter.xyz" in MAINNET_DENIED_HOSTS
+    assert "wss://api.rh.lighter.xyz/stream" in MAINNET_DENIED_WSS
+    with pytest.raises(EnvironmentViolation, match="MAINNET"):
+        EnvironmentGuard("testnet").check_endpoint(L, "wss://api.rh.lighter.xyz/stream")
+
+
+@pytest.mark.parametrize("idx", [4, 156, 158, 254])
+def test_allowed_lighter_api_key_indexes(idx: int) -> None:
+    assert idx in LIGHTER_ALLOWED_API_KEY_INDEXES
+    assert validate_lighter_api_key_index(idx) == idx
+
+
+@pytest.mark.parametrize("idx", [0, 1, 2, 3, 157, 255, -1, 256, 300, True, "4", 4.0, None])
+def test_reserved_or_invalid_lighter_api_key_indexes(idx: object) -> None:
+    if isinstance(idx, int) and not isinstance(idx, bool):
+        assert idx in LIGHTER_RESERVED_API_KEY_INDEXES or idx not in LIGHTER_ALLOWED_API_KEY_INDEXES
+    with pytest.raises(EnvironmentViolation, match="usable Lighter API key index"):
+        validate_lighter_api_key_index(idx)  # type: ignore[arg-type]
 
 
 # ------------------------------------------------------------------ redaction

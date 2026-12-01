@@ -1,8 +1,11 @@
-"""Lighter Testnet execution adapter (Sprint 5B). Official signing is injected, never bundled as a shared-object.
+"""Lighter Testnet execution adapter (Sprint 5B + 5C RH testnet). Official signing is injected, never bundled.
 
-Hosts (official docs.lighter.xyz environments, verified 2026-12-02): REST ``https://api.testnet.lighter.xyz``,
-WS ``wss://api.testnet.lighter.xyz/stream``, chain ID **300**. Mainnet hosts and chain 304 / 466324 are
-hard-denied by EnvironmentGuard.
+Default deployment is official **Lighter RH Testnet** (docs.lighter.xyz, verified 2026-12-02): REST
+``https://api.rh-testnet.lighter.xyz``, WS ``wss://api.rh-testnet.lighter.xyz/stream``, chain ID **300**.
+The classic testnet profile (``api.testnet.lighter.xyz``, also chain 300) is still documented and remains
+selectable only as a bound :class:`~trader_core.exec_base.DeploymentProfile`. Mainnet hosts (including
+``api.rh.lighter.xyz`` / ``wss://api.rh.lighter.xyz/stream``) and chain 304 / 466324 are hard-denied.
+API key indexes must be 4-156 or 158-254 (reserved 0-3, 157, 255).
 
 The official Python SDK "uses a binary for the signer; the code is in the lighter-go public repo" and "the
 same signer ships as a C shared library (``shared-object`` / ``.dylib`` / ``.dll``)". That is **not** a well-known
@@ -21,20 +24,28 @@ pure-Python library. This module therefore talks only to an injectable :class:`L
 from __future__ import annotations
 
 import json
+import socket
 from decimal import Decimal
+from http.client import HTTPConnection
 from typing import Any, Mapping, Protocol, runtime_checkable
+from urllib.parse import urlparse
 
 from trader_core.clock import Clock
-from trader_core.dec import ZERO
-from trader_core.exec_base import (BusinessRejectError, DeadManAck, EnvironmentGuard, ExecutionError,
-                                   QueryResult, VenueBalance, VenuePosition, make_error)
+from trader_core.dec import ZERO, loads as dec_loads
+from trader_core.exec_base import (DEFAULT_LIGHTER_PROFILE, BusinessRejectError, DeadManAck, DeploymentProfile,
+                                   EnvironmentGuard, EnvironmentViolation, ExecutionError, QueryResult,
+                                   VenueBalance, VenuePosition, make_error, validate_lighter_api_key_index)
+from trader_core.lighter_rest import (find_order, parse_balances, parse_next_nonce, parse_positions)
 from trader_core.models import Side, VenueId
-from trader_core.oms import EventKind, ExchangeEvent, FillReport, LIGHTER_MAX_NONCE, OrderSnapshot, TimeInForce
+from trader_core.oms import (EventKind, ExchangeEvent, FillReport, LIGHTER_MAX_NONCE, OrderSnapshot, TimeInForce,
+                             VenueOrderState)
 from trader_core.registry import InstrumentRegistry
 
-TESTNET_REST = "https://api.testnet.lighter.xyz"
-TESTNET_WS = "wss://api.testnet.lighter.xyz/stream"
+TESTNET_REST = DEFAULT_LIGHTER_PROFILE.rest_url
+TESTNET_WS = DEFAULT_LIGHTER_PROFILE.ws_url
 TESTNET_CHAIN_ID = 300
+AUTH_TOKEN_TTL_S = 3600  # official max is 8 hours; we mint 1 hour
+INACTIVE_ORDERS_LIMIT = 100  # official maximum for accountInactiveOrders
 REQUEST_TIMEOUT_S = 10
 # Official lighter-go constants.go (copied into docs_snapshot/lighter_go_constants_cancel_all_20261202.go)
 TX_L2_CREATE_ORDER = 14
@@ -64,6 +75,8 @@ class LighterSigner(Protocol):
     def sign_cancel_all_orders(self, *, time_in_force: int, time: int, cancel_all_market_index: int,
                                nonce: int, api_key_index: int, account_index: int) -> str: ...
 
+    def create_auth_token(self, *, deadline_unix: int, api_key_index: int, account_index: int) -> str: ...
+
 
 class OfficialLighterSigner:
     """Stub for the official lighter-go / WASM / C-shared-library signer.
@@ -90,6 +103,9 @@ class OfficialLighterSigner:
     def sign_cancel_all_orders(self, **kwargs: Any) -> str:
         return self._raise()
 
+    def create_auth_token(self, **kwargs: Any) -> str:
+        return self._raise()
+
 
 class RecordingSigner:
     """Test / dry-run signer: records the exact argument dict and returns a deterministic placeholder tx_info."""
@@ -110,6 +126,100 @@ class RecordingSigner:
     def sign_cancel_all_orders(self, **kwargs: Any) -> str:
         return self._rec("sign_cancel_all_orders", kwargs)
 
+    def create_auth_token(self, **kwargs: Any) -> str:
+        return self._rec("create_auth_token", kwargs)
+
+
+
+def assert_loopback_signer_target(url: str) -> str:
+    """Refuse any signer URL that is not ``http://127.0.0.1[:port][/path]`` or a ``unix://`` socket path."""
+    if not isinstance(url, str) or not url:
+        raise EnvironmentViolation("signer target must be a non-empty string")
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in url) or "\\" in url or not url.isascii():
+        raise EnvironmentViolation(f"malformed signer target: {url!r}")
+    if url.startswith("unix://"):
+        path = url[len("unix://"):]
+        if not path.startswith("/") or ".." in path.split("/"):
+            raise EnvironmentViolation(f"unix signer socket must be an absolute path, got {url!r}")
+        return url
+    parsed = urlparse(url)
+    if parsed.scheme != "http":
+        raise EnvironmentViolation("LocalHttpLighterSigner allows only http://127.0.0.1 or unix://")
+    host = (parsed.hostname or "").lower()
+    if host != "127.0.0.1":
+        raise EnvironmentViolation(f"signer target host {host!r} is not 127.0.0.1")
+    if parsed.port is not None and not 0 < parsed.port < 65536:
+        raise EnvironmentViolation(f"bad signer port in {url!r}")
+    if parsed.username or parsed.password:
+        raise EnvironmentViolation("userinfo in signer target refused")
+    return url
+
+
+class _UnixHTTPConnection(HTTPConnection):
+    def __init__(self, socket_path: str, timeout: int) -> None:
+        super().__init__("127.0.0.1", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+class LocalHttpLighterSigner:
+    """Python client for ``tools/lighter_signer_go``. Targets 127.0.0.1 or a unix socket only.
+
+    Does not load a C shared library. The static guard's no-shared-object / no-C-types rule is unchanged.
+    """
+
+    def __init__(self, base_url: str, *, timeout_s: int = 5) -> None:
+        self.base_url = assert_loopback_signer_target(base_url).rstrip("/")
+        self.timeout_s = timeout_s
+
+    def _post(self, path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        assert_loopback_signer_target(self.base_url if self.base_url.startswith("unix://") else self.base_url)
+        body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
+        if self.base_url.startswith("unix://"):
+            conn: HTTPConnection = _UnixHTTPConnection(self.base_url[len("unix://"):], self.timeout_s)
+            request_path = path
+        else:
+            parsed = urlparse(self.base_url)
+            conn = HTTPConnection("127.0.0.1", parsed.port or 80, timeout=self.timeout_s)
+            prefix = parsed.path.rstrip("/")
+            request_path = prefix + path
+        try:
+            conn.request("POST", request_path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        finally:
+            conn.close()
+        if resp.status >= 400:
+            raise OfficialSignerNotAvailable(f"local signer HTTP {resp.status}: {raw[:200]!r}")
+        data = json.loads(raw.decode("utf-8") or "{}")
+        if not isinstance(data, dict):
+            raise OfficialSignerNotAvailable("local signer returned a non-object")
+        if data.get("error"):
+            raise OfficialSignerNotAvailable(str(data["error"]))
+        return data
+
+    def sign_create_order(self, **kwargs: Any) -> str:
+        data = self._post("/v1/sign/create-order", kwargs)
+        return str(data["txInfo"])
+
+    def sign_cancel_order(self, **kwargs: Any) -> str:
+        data = self._post("/v1/sign/cancel-order", kwargs)
+        return str(data["txInfo"])
+
+    def sign_cancel_all_orders(self, **kwargs: Any) -> str:
+        data = self._post("/v1/sign/cancel-all", kwargs)
+        return str(data["txInfo"])
+
+    def create_auth_token(self, **kwargs: Any) -> str:
+        data = self._post("/v1/auth-token", kwargs)
+        return str(data["authToken"])
+
 
 def _to_int_exact(value: Decimal, step: Decimal, name: str) -> int:
     if step <= ZERO:
@@ -126,12 +236,28 @@ class LighterExecution:
 
     def __init__(self, guard: EnvironmentGuard, clock: Clock, registry: InstrumentRegistry, *,
                  signer: LighterSigner, account_index: int, api_key_index: int,
-                 dms_key_index: int, rest_url: str = TESTNET_REST, ws_url: str = TESTNET_WS,
-                 chain_id: int = TESTNET_CHAIN_ID, dry_run: bool = False,
+                 dms_key_index: int, profile: DeploymentProfile | str | None = None,
+                 rest_url: str | None = None, ws_url: str | None = None,
+                 chain_id: int | None = None, dry_run: bool = False,
                  request_timeout_s: int = REQUEST_TIMEOUT_S) -> None:
-        guard.check_endpoint(self.venue, rest_url)
-        guard.check_endpoint(self.venue, ws_url)
-        guard.check_chain_id(self.venue, chain_id)
+        if profile is None:
+            bound = DEFAULT_LIGHTER_PROFILE
+        elif isinstance(profile, str):
+            from trader_core.exec_base import DEPLOYMENT_PROFILES_BY_NAME
+            try:
+                bound = DEPLOYMENT_PROFILES_BY_NAME[profile]
+            except KeyError as exc:
+                raise EnvironmentViolation(f"unknown Lighter deployment profile {profile!r}") from exc
+        else:
+            bound = profile
+        if bound.venue is not self.venue:
+            raise EnvironmentViolation(f"profile {bound.name} is not a Lighter profile")
+        rest_url = rest_url if rest_url is not None else bound.rest_url
+        ws_url = ws_url if ws_url is not None else bound.ws_url
+        chain_id = TESTNET_CHAIN_ID if chain_id is None else chain_id
+        guard.check_bound_endpoints(self.venue, rest_url, ws_url, chain_id)
+        validate_lighter_api_key_index(api_key_index, name="api_key_index")
+        validate_lighter_api_key_index(dms_key_index, name="dms_key_index")
         if dms_key_index == api_key_index:
             raise ValueError("Lighter dms_key_index must differ from api_key_index (official 71003 rule)")
         self.guard, self.clock, self.registry = guard, clock, registry
@@ -139,6 +265,7 @@ class LighterExecution:
         self.account_index = account_index
         self.api_key_index = api_key_index
         self.dms_key_index = dms_key_index
+        self.profile = bound
         self.rest_url, self.ws_url, self.chain_id = rest_url.rstrip("/"), ws_url, chain_id
         self.dry_run = dry_run
         self.request_timeout_s = request_timeout_s
@@ -231,7 +358,7 @@ class LighterExecution:
                 if resp.status >= 400:
                     raise make_error(self.venue, text[:300], http_status=resp.status)
                 try:
-                    data = json.loads(text) if text else {}
+                    data = dec_loads(text) if text else {}
                 except json.JSONDecodeError:
                     data = {"raw": text}
                 if isinstance(data, dict) and data.get("code") not in (None, 200, "200"):
@@ -242,7 +369,13 @@ class LighterExecution:
         except Exception as exc:  # noqa: BLE001
             raise make_error(self.venue, f"{type(exc).__name__}: {exc}", exc=exc) from exc
 
-    async def _get(self, path: str, params: dict[str, str]) -> Any:
+    def _auth_token(self) -> str:
+        deadline = int(self.clock.now_ms() // 1000) + AUTH_TOKEN_TTL_S
+        return self.signer.create_auth_token(
+            deadline_unix=deadline, api_key_index=self.api_key_index, account_index=self.account_index,
+        )
+
+    async def _get(self, path: str, params: dict[str, str], *, headers: dict[str, str] | None = None) -> Any:
         if self.dry_run:
             raise RuntimeError("dry-run: Lighter network disabled")
         self.guard.check_endpoint(self.venue, self.rest_url)
@@ -250,12 +383,12 @@ class LighterExecution:
             import aiohttp
             if self._session is None:
                 self._session = aiohttp.ClientSession()
-            async with self._session.get(self.rest_url + path, params=params,
+            async with self._session.get(self.rest_url + path, params=params, headers=headers,
                                          timeout=aiohttp.ClientTimeout(total=self.request_timeout_s)) as resp:
                 text = await resp.text()
                 if resp.status >= 400:
                     raise make_error(self.venue, text[:300], http_status=resp.status)
-                return json.loads(text) if text else {}
+                return dec_loads(text) if text else {}
         except ExecutionError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -276,17 +409,27 @@ class LighterExecution:
     async def query_order(self, client_order_id: str) -> QueryResult:
         if self.dry_run:
             return QueryResult(found=None, next_nonce=None)
-        # official wasm-signer.md: GET /api/v1/nextNonce
-        data = await self._get("/api/v1/nextNonce",
-                               {"account_index": str(self.account_index), "api_key_index": str(self.api_key_index)})
-        nxt = data.get("next_nonce") if isinstance(data, dict) else None
+        nxt_i: int | None = None
         try:
-            nxt_i = int(nxt) if nxt is not None else None
-        except (TypeError, ValueError):
+            nonce_body = await self._get("/api/v1/nextNonce", {
+                "account_index": str(self.account_index), "api_key_index": str(self.api_key_index),
+            })
+            nxt_i = parse_next_nonce(nonce_body)
+        except ExecutionError:
             nxt_i = None
-        # accountActiveOrders path is mentioned in official signing docs by name; the exact REST path/schema
-        # for a single-order lookup is TODO: VERIFY_FROM_DOCS. We return next_nonce when present.
-        return QueryResult(found=None, next_nonce=nxt_i)
+        auth = {"Authorization": self._auth_token()}
+        found: VenueOrderState | None = None
+        active = await self._get("/api/v1/accountActiveOrders", {
+            "account_index": str(self.account_index),
+        }, headers=auth)
+        found = find_order(active, client_order_id)
+        if found is None:
+            inactive = await self._get("/api/v1/accountInactiveOrders", {
+                "account_index": str(self.account_index),
+                "limit": str(INACTIVE_ORDERS_LIMIT),
+            }, headers=auth)
+            found = find_order(inactive, client_order_id)
+        return QueryResult(found=found, next_nonce=nxt_i)
 
     async def poll_events(self, now_ms: int) -> list[ExchangeEvent]:
         ev, self._events = self._events, []
@@ -298,16 +441,18 @@ class LighterExecution:
         return evs
 
     async def query_positions(self) -> tuple[VenuePosition, ...]:
-        # Official account-data path/schema was not in the pages snapshotted for Sprint 5B.
-        # TODO: VERIFY_FROM_DOCS (docs.lighter.xyz developers/integration-guides/account-data.md).
         if self.dry_run:
             return ()
-        raise BusinessRejectError(self.venue, "TODO: VERIFY_FROM_DOCS Lighter account/position REST path")
+        body = await self._get("/api/v1/account", {"by": "index", "value": str(self.account_index)})
+        rows = parse_positions(body)
+        return tuple(VenuePosition(self.venue, r["native_symbol"], r["qty"], r["entry_price"]) for r in rows)
 
     async def query_balances(self) -> tuple[VenueBalance, ...]:
         if self.dry_run:
             return ()
-        raise BusinessRejectError(self.venue, "TODO: VERIFY_FROM_DOCS Lighter account/balance REST path")
+        body = await self._get("/api/v1/account", {"by": "index", "value": str(self.account_index)})
+        rows = parse_balances(body)
+        return tuple(VenueBalance(self.venue, r["asset"], r["total"], r["available"]) for r in rows)
 
     async def set_dead_man_switch(self, deadline_ms: int | None, *, nonce: int | None = None) -> DeadManAck:
         n = 0 if nonce is None else nonce
@@ -356,6 +501,18 @@ def _parse_lighter_ws(frame: Mapping[str, Any]) -> list[ExchangeEvent]:
     return evs
 
 
+
+def fetch_public_json(url: str, *, guard: EnvironmentGuard, timeout_s: int = 10) -> Any:
+    """Unauthenticated GET of a documented Lighter testnet URL. Used for orderBookDetails / orderBookOrders."""
+    from urllib.request import Request, urlopen
+    guard.check_endpoint(VenueId.LIGHTER, url)
+    req = Request(url, method="GET", headers={"User-Agent": "trader-core-testnet-smoke"})
+    with urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 — host already EnvironmentGuard-checked
+        raw = resp.read()
+    return dec_loads(raw) if raw else {}
+
+
 __all__ = ["TESTNET_CHAIN_ID", "TESTNET_REST", "TESTNET_WS", "TX_L2_CANCEL_ALL_ORDERS", "TX_L2_CANCEL_ORDER",
-           "TX_L2_CREATE_ORDER", "LighterExecution", "LighterSigner", "OfficialLighterSigner",
-           "OfficialSignerNotAvailable", "RecordingSigner"]
+           "TX_L2_CREATE_ORDER", "LighterExecution", "LighterSigner", "LocalHttpLighterSigner",
+           "OfficialLighterSigner", "OfficialSignerNotAvailable", "RecordingSigner",
+           "assert_loopback_signer_target", "fetch_public_json"]

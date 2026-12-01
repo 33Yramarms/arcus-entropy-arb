@@ -1,0 +1,13 @@
+# Build output — never commit binaries (static guard + Sprint 5C rule).
+/lighter-signer
+/lighter_signer
+/signer
+/bin/
+/dist/
+*.so
+*.dylib
+*.dll
+*.a
+*.exe
+*.o
+*.test

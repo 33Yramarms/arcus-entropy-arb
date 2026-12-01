@@ -21,7 +21,10 @@ hard-coded 65 s. Arcus/HL default window is 60 s (~65 s wait). Lighter's officia
 so a Lighter kill test waits ~365 s with the default 360 s window. A 65 s wait on Lighter would be a false
 negative (the order would still be live).
 
-``--dry-run-sign`` never opens a socket. This script does not import aiohttp/websockets; adapters do.
+``--dry-run-sign`` never opens a socket (RH Lighter market_id / precision come from the bundled
+sanitized ``orderBookDetails`` fixture so we do not hard-code mainnet ids). Use
+``--fetch-public-books`` (optionally with ``--dry-run-sign``) or a live run on green-poke-1 to
+GET official testnet books. This script does not import aiohttp/websockets/urllib; adapters do.
 """
 from __future__ import annotations
 
@@ -29,6 +32,7 @@ import argparse
 import os
 import sys
 import time
+import copy
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping
@@ -38,21 +42,25 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from trader_core.clock import SystemClock  # noqa: E402
 from trader_core.dead_man_switch import DmsVenueConfig, lighter_dms_config  # noqa: E402
-from trader_core.dec import ZERO  # noqa: E402
+from trader_core.dec import ZERO, loads as dec_loads  # noqa: E402
 from trader_core.decision_loop import DecisionLoopConfig  # noqa: E402
 from trader_core.exec_arcus import TESTNET_REST as ARCUS_REST, TESTNET_WS as ARCUS_WS, ArcusExecution  # noqa: E402
-from trader_core.exec_base import (EnvironmentGuard, EnvironmentViolation, MAINNET_DENIED_HOSTS,  # noqa: E402
-                                   TESTNET_HOSTS, install_redaction)
+from trader_core.exec_base import (DEFAULT_LIGHTER_PROFILE, EnvironmentGuard, EnvironmentViolation,  # noqa: E402
+                                   MAINNET_DENIED_HOSTS, MAINNET_DENIED_WSS, TESTNET_HOSTS, install_redaction)
 from trader_core.exec_hyperliquid import (TESTNET_REST as HL_REST, TESTNET_WS as HL_WS,  # noqa: E402
-                                          HyperliquidExecution)
+                                          HyperliquidExecution, fetch_all_mids)
 from trader_core.exec_lighter import (TESTNET_CHAIN_ID, TESTNET_REST as L_REST, TESTNET_WS as L_WS,  # noqa: E402
-                                      LighterExecution, OfficialLighterSigner, OfficialSignerNotAvailable,
-                                      RecordingSigner)
+                                      LighterExecution, LocalHttpLighterSigner, OfficialLighterSigner,
+                                      OfficialSignerNotAvailable, RecordingSigner, fetch_public_json)
+from trader_core.lighter_rest import (market_spec_for_symbol, mid_from_top, parse_order_book_details,  # noqa: E402
+                                      parse_order_book_top)
 from trader_core.models import Side, VenueId  # noqa: E402
 from trader_core.oms import OrderRequest, OrderSnapshot, OrderStatus, OrderType, TimeInForce, LegRole  # noqa: E402
-from trader_core.registry_sync import load_config, registry_from_config  # noqa: E402
+from trader_core.registry_sync import load_config, parse_lighter_specs, registry_from_config  # noqa: E402
 
 DEFAULT_CONFIG = ROOT / "config" / "instruments.json"
+DEFAULT_LIGHTER_OBD_FIXTURE = ROOT / "tests" / "fixtures" / "lighter_rh_testnet_orderBookDetails_sanitized.json"
+DEFAULT_LIGHTER_BOOK_FIXTURE = ROOT / "tests" / "fixtures" / "lighter_rh_testnet_orderBookOrders_sanitized.json"
 DMS_KILL_MARGIN_MS = 5_000
 VENUE_NAMES = {"arcus": VenueId.ARCUS, "hyperliquid": VenueId.HYPERLIQUID, "hl": VenueId.HYPERLIQUID,
                "lighter": VenueId.LIGHTER}
@@ -118,16 +126,44 @@ def phase1_dry(adapters: Mapping[VenueId, Any], windows: Mapping[VenueId, int], 
     return notes
 
 
-def phase2_dry(adapters: Mapping[VenueId, Any], symbol: str, natives: Mapping[VenueId, str],
-               qty: Decimal, mid: Decimal, clock_ms: int) -> list[str]:
-    notes = ["phase 2 (dry-run): sign a post-only 5% through the far touch, then sign a cancel (no send)"]
-    far = mid * Decimal("0.95")  # buy 5% below mid, post-only
+def phase2_place(adapters: Mapping[VenueId, Any], symbol: str, natives: Mapping[VenueId, str],
+                 qty: Decimal, mids: Mapping[VenueId, Decimal], clock_ms: int, *, dry: bool) -> list[str]:
+    kind = "dry-run" if dry else "LIVE testnet"
+    notes = [f"phase 2 ({kind}): post-only 5% through the far touch of each venue TESTNET mid, then cancel"]
     for v, ad in adapters.items():
+        if v not in mids:
+            notes.append(f"  {v.value}: skipped (no TESTNET mid; see TODO above)")
+            continue
+        mid = mids[v]
+        far = mid * Decimal("0.95")  # buy 5% below mid, post-only
         order = build_dummy_order(v, symbol, natives[v], qty, far, clock_ms)
         _run(ad.submit_order(order))
         _run(ad.cancel_order(order))
-        notes.append(f"  {v.value}: signed post-only buy {qty} @ {far} and cancel, client_order_id={order.client_order_id}")
+        notes.append(f"  {v.value}: mid={mid} far={far} qty={qty} client_order_id={order.client_order_id}")
     return notes
+
+
+def overlay_lighter_specs(doc: dict[str, Any], details_body: Mapping[str, Any], symbols: list[str]) -> dict[str, Any]:
+    """Replace Lighter market_id / tick / lot / min_notional from official orderBookDetails (no mainnet ids)."""
+    out = copy.deepcopy(doc)
+    specs = parse_lighter_specs(details_body)
+    want = {s.upper() for s in symbols}
+    for inst in out["instruments"]:
+        sym = str(inst["canonical_symbol"]).upper()
+        if sym not in want:
+            continue
+        live = specs.get(sym)
+        if live is None:
+            raise SystemExit(f"{sym} is not in the Lighter RH testnet orderBookDetails body")
+        for lst in inst["listings"]:
+            if lst.get("venue") != "lighter":
+                continue
+            lst["market_id"] = live.market_id
+            lst["tick_size"] = format(live.tick_size, "f")
+            lst["lot_size"] = format(live.lot_size, "f")
+            if live.min_notional is not None:
+                lst["min_notional"] = format(live.min_notional, "f")
+    return out
 
 
 def phase3_note() -> list[str]:
@@ -158,6 +194,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="after phase 2, stop renewing and wait (window+5s, per venue) for venue-side auto-cancel")
     ap.add_argument("--phase", default="all", choices=("all", "1", "2", "3"))
     ap.add_argument("--config", default=str(DEFAULT_CONFIG))
+    ap.add_argument("--fetch-public-books", action="store_true",
+                    help="GET official TESTNET public books (Lighter RH orderBookDetails / orderBookOrders, "
+                         "HL allMids). Default off for --dry-run-sign so tests stay offline.")
+    ap.add_argument("--lighter-orderbook-fixture", default=str(DEFAULT_LIGHTER_OBD_FIXTURE),
+                    help="Sanitized orderBookDetails JSON used when not fetching")
     args = ap.parse_args(argv)
 
     try:
@@ -175,6 +216,12 @@ def main(argv: list[str] | None = None) -> int:
             guard.check_endpoint(VenueId.ARCUS if "arcus" in bad else (
                 VenueId.HYPERLIQUID if "hyperliquid" in bad else VenueId.LIGHTER), f"https://{bad}")
             raise SystemExit(f"EnvironmentGuard failed to refuse mainnet host {bad}")
+        except EnvironmentViolation:
+            pass
+    for wss in sorted(MAINNET_DENIED_WSS):
+        try:
+            guard.check_endpoint(VenueId.LIGHTER, wss)
+            raise SystemExit(f"EnvironmentGuard failed to refuse RH mainnet WSS {wss}")
         except EnvironmentViolation:
             pass
     try:
@@ -196,8 +243,21 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("no venues")
 
     dry = bool(args.dry_run_sign)
+    fetch_books = (not dry) or bool(args.fetch_public_books)
     clock = SystemClock()
-    registry = registry_from_config(load_config(args.config), symbols=[args.symbol])
+    config_doc = load_config(args.config)
+    lighter_src = "fixture"
+    details_body: dict[str, Any]
+    if fetch_books:
+        details_url = DEFAULT_LIGHTER_PROFILE.rest_url.rstrip("/") + "/api/v1/orderBookDetails"
+        details_body = fetch_public_json(details_url, guard=guard)
+        lighter_src = details_url
+    else:
+        fixture = Path(args.lighter_orderbook_fixture)
+        details_body = dec_loads(fixture.read_text())
+        lighter_src = str(fixture)
+    config_doc = overlay_lighter_specs(config_doc, details_body, [args.symbol])
+    registry = registry_from_config(config_doc, symbols=[args.symbol])
     adapters: dict[VenueId, Any] = {}
     windows: dict[VenueId, int] = {}
     natives: dict[VenueId, str] = {}
@@ -235,13 +295,14 @@ def main(argv: list[str] | None = None) -> int:
                                                rest_url=HL_REST, ws_url=HL_WS, dry_run=dry)
             windows[v] = DmsVenueConfig(v).window_ms
         else:
-            cfg = lighter_dms_config(dms_key_slot=int(os.environ.get("LIGHTER_TESTNET_DMS_KEY_INDEX", "1")),
-                                     order_key_slot=int(os.environ.get("LIGHTER_TESTNET_API_KEY_INDEX", "0")))
+            cfg = lighter_dms_config(dms_key_slot=int(os.environ.get("LIGHTER_TESTNET_DMS_KEY_INDEX", "5")),
+                                     order_key_slot=int(os.environ.get("LIGHTER_TESTNET_API_KEY_INDEX", "4")))
             signer: Any
             if dry:
                 signer = RecordingSigner()
             else:
-                signer = OfficialLighterSigner()
+                signer_url = os.environ.get("LIGHTER_SIGNER_URL", "").strip()
+                signer = LocalHttpLighterSigner(signer_url) if signer_url else OfficialLighterSigner()
             adapters[v] = LighterExecution(
                 guard, clock, registry, signer=signer,
                 account_index=int(os.environ.get("LIGHTER_TESTNET_ACCOUNT_INDEX", "0")),
@@ -250,11 +311,68 @@ def main(argv: list[str] | None = None) -> int:
             )
             windows[v] = cfg.window_ms
 
-    notes = [f"dry_run={dry} venues={[v.value for v in venues]} symbol={args.symbol} q_usd={args.q_usd}",
-             f"DecisionLoopConfig close_mode default={DecisionLoopConfig().close_mode}"]
+    notes = [f"dry_run={dry} fetch_public_books={fetch_books} venues={[v.value for v in venues]} "
+             f"symbol={args.symbol} q_usd={args.q_usd}",
+             f"DecisionLoopConfig close_mode default={DecisionLoopConfig().close_mode}",
+             f"Lighter deployment default={DEFAULT_LIGHTER_PROFILE.name} rest={L_REST}"]
     now = clock.now_ms()
-    mid = Decimal(60000) if args.symbol == "BTC" else Decimal(180)  # dry-run only; live phases should read the book
+    # Per-venue TESTNET mids. Never use a hardcoded mainnet mid / market_id.
+    mids: dict[VenueId, Decimal] = {}
+    l_specs = parse_order_book_details(details_body)
+    try:
+        l_spec = market_spec_for_symbol(l_specs, args.symbol)
+    except KeyError as exc:
+        raise SystemExit(str(exc)) from exc
+    listing_l = registry.listing(VenueId.LIGHTER, args.symbol) if VenueId.LIGHTER in venues else None
+    if listing_l is not None:
+        notes.append(f"Lighter RH specs from {lighter_src}: {args.symbol} market_id={listing_l.market_id} "
+                     f"tick={listing_l.tick_size} lot={listing_l.lot_size} (not a mainnet id)")
+        if listing_l.market_id in (0, 1) and args.symbol == "BTC":
+            raise SystemExit("refusing hardcoded-looking Lighter mainnet market_id for BTC; expected RH testnet id")
+    l_mid = l_spec.mark_price
+    if fetch_books and l_spec.market_id is not None:
+        book_url = (DEFAULT_LIGHTER_PROFILE.rest_url.rstrip("/")
+                    + f"/api/v1/orderBookOrders?market_id={l_spec.market_id}&limit=1")
+        try:
+            top = parse_order_book_top(fetch_public_json(book_url, guard=guard))
+            book_mid = mid_from_top(*top)
+            if book_mid is not None:
+                l_mid = book_mid
+                notes.append(f"Lighter RH live book mid={l_mid} (best bid/ask)")
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"Lighter orderBookOrders unavailable ({type(exc).__name__}); using mark_price={l_mid}")
+    elif not fetch_books and DEFAULT_LIGHTER_BOOK_FIXTURE.is_file() and args.symbol == "BTC":
+        top = parse_order_book_top(dec_loads(DEFAULT_LIGHTER_BOOK_FIXTURE.read_text()))
+        book_mid = mid_from_top(*top)
+        if book_mid is not None:
+            l_mid = book_mid
+            notes.append(f"Lighter RH fixture book mid={l_mid} (sanitized orderBookOrders)")
+    if l_mid is None:
+        raise SystemExit(f"no Lighter testnet mid for {args.symbol} (mark_price missing)")
+    if VenueId.LIGHTER in venues:
+        mids[VenueId.LIGHTER] = l_mid
+    if VenueId.HYPERLIQUID in venues:
+        if fetch_books:
+            hl_all = fetch_all_mids(guard, HL_REST)
+            coin = natives[VenueId.HYPERLIQUID]
+            if coin not in hl_all:
+                raise SystemExit(f"HL testnet allMids has no mid for {coin!r}")
+            mids[VenueId.HYPERLIQUID] = hl_all[coin]
+            notes.append(f"HL testnet allMids {coin}={mids[VenueId.HYPERLIQUID]}")
+        else:
+            mids[VenueId.HYPERLIQUID] = l_mid
+            notes.append("dry-run (no fetch): Hyperliquid mid not pulled; using Lighter RH testnet mid "
+                         "for signing geometry only (not a mainnet book)")
+    if VenueId.ARCUS in venues:
+        if fetch_books:
+            notes.append("TODO: VERIFY_FROM_DOCS Arcus public testnet mid/BBO path; refusing a mainnet fallback. "
+                         "Phase 2 will skip Arcus.")
+        else:
+            mids[VenueId.ARCUS] = l_mid
+            notes.append("dry-run (no fetch): Arcus mid not pulled; using Lighter RH testnet mid "
+                         "for signing geometry only (not a mainnet book)")
     # size is a multiple of the tightest lot among selected venues (Decimal only; never a float)
+    mid = l_mid
     qty = Decimal(args.q_usd) / mid
     lots = [registry.listing(v, args.symbol).lot_size for v in venues]
     step = max(lots)   # coarsest lot; must still be a multiple of every finer lot
@@ -284,11 +402,12 @@ def main(argv: list[str] | None = None) -> int:
     elif "1" in phases:
         notes += phase1_dry(adapters, windows, now)
 
-    if "2" in phases and dry:
-        notes += phase2_dry(adapters, args.symbol, natives, qty, mid, now)
-    elif "2" in phases:
-        notes.append("LIVE phase 2 (far post-only + cancel) requires --dry-run-sign on this box; "
-                     "run without it only on green-poke-1.")
+    if "2" in phases:
+        try:
+            notes += phase2_place(adapters, args.symbol, natives, qty, mids, now, dry=dry)
+        except OfficialSignerNotAvailable as exc:
+            notes.append(f"Lighter official signer unavailable: {exc}")
+            return 2
 
     if args.test_dms_kill:
         notes.append("--test-dms-kill: wait is derived from each venue window + "
@@ -305,7 +424,23 @@ def main(argv: list[str] | None = None) -> int:
             notes.append("  (live reconnect / query lives on green-poke-1; see the Sprint 5B report.)")
 
     if "3" in phases:
-        notes += phase3_note()
+        if dry:
+            notes += phase3_note()
+        else:
+            import asyncio
+
+            async def _live3() -> None:
+                for v, ad in adapters.items():
+                    bals = await ad.query_balances()
+                    poss = await ad.query_positions()
+                    notes.append(f"  phase 3 {v.value}: balances={bals} positions={poss}")
+            try:
+                asyncio.run(_live3())
+                notes.append("phase 3 live: OMS reconciliation should call query_order on each client_order_id "
+                             "(Lighter accountActiveOrders / accountInactiveOrders).")
+            except OfficialSignerNotAvailable as exc:
+                notes.append(f"Lighter official signer unavailable: {exc}")
+                return 2
 
     for line in notes:
         print(line)

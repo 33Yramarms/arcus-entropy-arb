@@ -1,0 +1,17 @@
+This directory is a minimal local HTTP/unix-socket wrapper around the official
+open-source Lighter signer.
+
+The wrapper source in this directory is licensed under the Apache License,
+Version 2.0 (the same license as upstream lighter-go). You may obtain a copy
+of the License at:
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Upstream dependency (pinned in go.mod, source only, no vendored shared-object):
+
+    github.com/elliottech/lighter-go   Apache-2.0
+    (do not use retracted v1.0.1 — GenerateAPIKey with a non-empty seed
+    produced weak API keys; use a later commit / v1.0.2+)
+
+This wrapper does not redistribute official prebuilt ``shared-object`` /
+``.dylib`` / ``.dll`` artifacts from lighter-go/sharedlib or GitHub releases.

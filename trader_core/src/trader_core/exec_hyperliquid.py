@@ -20,10 +20,10 @@ from typing import Any, Mapping
 import msgpack
 from eth_account import Account
 from eth_account.messages import encode_typed_data
-from eth_utils import keccak, to_hex
+from eth_utils import keccak
 
 from trader_core.clock import Clock
-from trader_core.dec import ZERO
+from trader_core.dec import ZERO, loads as dec_loads
 from trader_core.exec_base import (BusinessRejectError, DeadManAck, EnvironmentGuard, ExecutionError,
                                    QueryResult, VenueBalance, VenuePosition, make_error)
 from trader_core.hl_format import conservative_price_rounding, format_price, format_size, to_wire
@@ -77,7 +77,10 @@ def sign_l1_action(secret_hex: str, action: Mapping[str, Any], nonce: int, *,
     }
     encoded = encode_typed_data(full_message=typed)
     signed = Account.from_key(secret_hex).sign_message(encoded)
-    return {"r": to_hex(signed.r), "s": to_hex(signed.s), "v": int(signed.v)}
+    # eth_utils.to_hex(int) strips leading zero nibbles; EIP-712 r/s are 32-byte words.
+    return {"r": "0x" + int(signed.r).to_bytes(32, "big").hex(),
+            "s": "0x" + int(signed.s).to_bytes(32, "big").hex(),
+            "v": int(signed.v)}
 
 
 class HyperliquidExecution:
@@ -312,4 +315,26 @@ def _parse_hl_ws(frame: Mapping[str, Any], account: str) -> list[ExchangeEvent]:
     return evs
 
 
-__all__ = ["TESTNET_REST", "TESTNET_WS", "HyperliquidExecution", "action_hash", "sign_l1_action"]
+
+def fetch_all_mids(guard: EnvironmentGuard, rest_url: str = TESTNET_REST, *, timeout_s: int = 10) -> dict[str, Decimal]:
+    """Unauthenticated POST ``{"type": "allMids"}`` to official HL testnet ``/info``."""
+    from urllib.request import Request, urlopen
+    guard.check_endpoint(VenueId.HYPERLIQUID, rest_url)
+    target = rest_url.rstrip("/") + "/info"
+    payload = json.dumps({"type": "allMids"}).encode("utf-8")
+    req = Request(target, data=payload, method="POST",
+                  headers={"User-Agent": "trader-core-testnet-smoke", "Content-Type": "application/json"})
+    with urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 — host already EnvironmentGuard-checked
+        raw = resp.read()
+    data = dec_loads(raw) if raw else {}
+    if not isinstance(data, dict):
+        raise BusinessRejectError(VenueId.HYPERLIQUID, "allMids did not return an object")
+    out: dict[str, Decimal] = {}
+    for k, v in data.items():
+        if v in (None, ""):
+            continue
+        out[str(k)] = Decimal(str(v))
+    return out
+
+
+__all__ = ["TESTNET_REST", "TESTNET_WS", "HyperliquidExecution", "action_hash", "fetch_all_mids", "sign_l1_action"]

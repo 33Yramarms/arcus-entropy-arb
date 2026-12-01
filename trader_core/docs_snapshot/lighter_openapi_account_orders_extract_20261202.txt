@@ -1,0 +1,266 @@
+PATH /api/v1/orderBookDetails params:
+  {'name': 'market_id', 'in': 'query', 'required': False, 'schema': {'type': 'integer', 'format': 'int16', 'default': '255'}}
+  {'name': 'filter', 'in': 'query', 'required': False, 'schema': {'type': 'string', 'enum': ['all', 'spot', 'perp'], 'default': 'all'}, 'description': 'Filter order books by type'}
+SCHEMA DetailedAccounts required=['code', 'total', 'accounts', 'next_cursor']
+  - code: integer (int32)  
+  - message: string  
+  - total: integer (int64)  
+  - accounts: array[#/components/schemas/DetailedAccount]  
+  - next_cursor: string  
+
+SCHEMA DetailedAccount required=['code', 'account_type', 'index', 'l1_address', 'cancel_all_time', 'total_order_count', 'total_isolated_order_count', 'pending_order_count', 'available_balance', 'status', 'collateral', 'transaction_time', 'account_index', 'name', 'description', 'can_invite', 'referral_points_percentage', 'can_rfq', 'can_rfq_market_ids', 'agent_enabled', 'created_at', 'metadata', 'positions', 'assets', 'total_asset_value', 'cross_asset_value', 'cross_initial_margin_requirement', 'cross_maintenance_margin_requirement', 'pool_info', 'shares']
+  - code: integer (int32)  
+  - message: string  
+  - account_type: integer (uint8)  
+  - account_trading_mode: integer (uint8)  Classic=0 and Unified=1
+  - index: integer (int64)  
+  - l1_address: string  
+  - cancel_all_time: integer (int64)  
+  - total_order_count: integer (int64)  
+  - total_isolated_order_count: integer (int64)  
+  - pending_order_count: integer (int64)  
+  - available_balance: string  
+  - status: integer (uint8)  
+  - collateral: string  
+  - account_index: integer (int64)  
+  - name: string  
+  - description: string  
+  - can_invite: boolean (boolean)   Remove After FE uses L1 meta endpoint
+  - referral_points_percentage: string   Remove After FE uses L1 meta endpoint
+  - positions: array[#/components/schemas/AccountPosition]  
+  - assets: array[#/components/schemas/AccountAsset]  
+  - total_asset_value: string  
+  - cross_asset_value: string  
+  - pool_info: #/components/schemas/PublicPoolInfo  
+  - shares: array[#/components/schemas/PublicPoolShare]  
+  - created_at: integer (int64)  
+  - transaction_time: integer (int64)  
+  - pending_unlocks: array[#/components/schemas/PendingUnlock]  
+  - approved_integrators: array[#/components/schemas/ApprovedIntegrator]  
+  - can_rfq: boolean (boolean)  
+  - cross_initial_margin_requirement: string  
+  - cross_maintenance_margin_requirement: string  
+  - can_rfq_market_ids: array[string]  
+  - metadata: #/components/schemas/SubAccountMetadata  
+  - agent_enabled: boolean (boolean)  
+  - bo_positions: array[#/components/schemas/AccountBinaryOptionsPosition]  
+
+SCHEMA Account required=['code', 'account_type', 'index', 'l1_address', 'cancel_all_time', 'total_order_count', 'total_isolated_order_count', 'pending_order_count', 'available_balance', 'status', 'collateral', 'account_trading_mode', 'transaction_time']
+  - code: integer (int32)  
+  - message: string  
+  - account_type: integer (uint8)  
+  - account_trading_mode: integer (uint8)  Classic=0 and Unified=1
+  - index: integer (int64)  
+  - l1_address: string  
+  - cancel_all_time: integer (int64)  
+  - total_order_count: integer (int64)  
+  - total_isolated_order_count: integer (int64)  
+  - pending_order_count: integer (int64)  
+  - available_balance: string  
+  - status: integer (uint8)  
+  - collateral: string  
+  - transaction_time: integer (int64)  
+
+SCHEMA AccountPosition required=['market_id', 'symbol', 'initial_margin_fraction', 'open_order_count', 'pending_order_count', 'position_tied_order_count', 'sign', 'position', 'avg_entry_price', 'position_value', 'unrealized_pnl', 'realized_pnl', 'liquidation_price', 'margin_mode', 'margin_set_flag', 'allocated_margin', 'total_discount']
+  - market_id: integer (int16)  
+  - symbol: string  
+  - initial_margin_fraction: string  
+  - open_order_count: integer (int64)  
+  - pending_order_count: integer (int64)  
+  - position_tied_order_count: integer (int64)  
+  - sign: integer (int32)  
+  - position: string  
+  - avg_entry_price: string  
+  - position_value: string  
+  - unrealized_pnl: string  
+  - realized_pnl: string  
+  - liquidation_price: string  
+  - total_funding_paid_out: string  
+  - margin_mode: integer (int32)  
+  - allocated_margin: string  
+  - total_discount: string  
+  - margin_set_flag: integer (int32)  
+
+SCHEMA AccountAsset required=['symbol', 'asset_id', 'balance', 'locked_balance', 'margin_mode', 'margin_balance', 'multiplier']
+  - symbol: string  
+  - asset_id: integer (int16)  
+  - balance: string  
+  - locked_balance: string  
+  - margin_balance: string  
+  - margin_mode: string  
+  - multiplier: string  
+
+SCHEMA Orders required=['code', 'orders']
+  - code: integer (int32)  
+  - message: string  
+  - next_cursor: string  
+  - orders: array[#/components/schemas/Order]  
+
+SCHEMA Order required=['order_index', 'client_order_index', 'order_id', 'client_order_id', 'market_index', 'owner_account_index', 'initial_base_amount', 'price', 'nonce', 'remaining_base_amount', 'is_ask', 'base_size', 'base_price', 'filled_base_amount', 'filled_quote_amount', 'side', 'type', 'time_in_force', 'reduce_only', 'trigger_price', 'order_expiry', 'status', 'trigger_status', 'trigger_time', 'parent_order_index', 'parent_order_id', 'to_trigger_order_id_0', 'to_trigger_order_id_1', 'to_cancel_order_id_0', 'integrator_fee_collector_index', 'integrator_taker_fee', 'integrator_maker_fee', 'order_flags', 'block_height', 'timestamp', 'created_at', 'updated_at', 'transaction_time', 'order_version', 'market_symbol', 'market_kind']
+  - order_index: integer (int64)  
+  - client_order_index: integer (int64)  
+  - order_id: string  
+  - client_order_id: string  
+  - market_index: integer (int16)  
+  - owner_account_index: integer (int64)  
+  - initial_base_amount: string  
+  - price: string  
+  - nonce: integer (int64)  
+  - remaining_base_amount: string  
+  - is_ask: boolean (boolean)  
+  - base_size: integer (int64)  
+  - base_price: integer (int32)  
+  - filled_base_amount: string  
+  - filled_quote_amount: string  
+  - side: string   TODO: remove this
+  - type: string  
+  - time_in_force: string  
+  - reduce_only: boolean (boolean)  
+  - trigger_price: string  
+  - order_expiry: integer (int64)  
+  - status: string  
+  - trigger_status: string  
+  - trigger_time: integer (int64)  
+  - parent_order_index: integer (int64)  
+  - parent_order_id: string  
+  - to_trigger_order_id_0: string  
+  - to_trigger_order_id_1: string  
+  - to_cancel_order_id_0: string  
+  - block_height: integer (int64)  
+  - timestamp: integer (int64)  
+  - created_at: integer (int64)  
+  - updated_at: integer (int64)  
+  - transaction_time: integer (int64)  
+  - integrator_fee_collector_index: string  
+  - integrator_maker_fee: string  
+  - integrator_taker_fee: string  
+  - order_flags: integer (int64)  
+  - order_version: integer (int64)  
+  - market_symbol: string  
+  - market_kind: string  
+
+SCHEMA SimpleOrder required=['order_index', 'order_id', 'owner_account_index', 'initial_base_amount', 'remaining_base_amount', 'price', 'order_expiry', 'transaction_time']
+  - order_index: integer (int64)  
+  - order_id: string  
+  - owner_account_index: integer (int64)  
+  - initial_base_amount: string  
+  - remaining_base_amount: string  
+  - price: string  
+  - order_expiry: integer (int64)  
+  - transaction_time: integer (int64)  
+
+SCHEMA Trades required=['code', 'trades']
+  - code: integer (int32)  
+  - message: string  
+  - next_cursor: string  
+  - trades: array[#/components/schemas/Trade]  
+
+SCHEMA Trade required=['trade_id', 'trade_id_str', 'tx_hash', 'type', 'market_id', 'size', 'price', 'usd_amount', 'ask_id', 'bid_id', 'ask_client_id', 'ask_client_id_str', 'bid_client_id', 'bid_client_id_str', 'ask_account_id', 'bid_account_id', 'is_maker_ask', 'block_height', 'timestamp', 'taker_position_size_before', 'taker_entry_quote_before', 'taker_initial_margin_fraction_before', 'taker_position_sign_changed', 'maker_position_size_before', 'maker_entry_quote_before', 'maker_initial_margin_fraction_before', 'maker_position_sign_changed', 'transaction_time', 'ask_account_pnl', 'bid_account_pnl', 'integrator_taker_fee', 'integrator_taker_fee_collector_index', 'integrator_maker_fee', 'integrator_maker_fee_collector_index', 'taker_allocated_margin_usdc_before', 'taker_allocated_margin_usdc_after', 'maker_allocated_margin_usdc_before', 'maker_allocated_margin_usdc_after', 'ask_order_version', 'bid_order_version', 'market_symbol', 'market_kind']
+  - trade_id: integer (int64)  
+  - tx_hash: string  
+  - type: string  
+  - market_id: integer (int16)  
+  - size: string  
+  - price: string  
+  - usd_amount: string  
+  - ask_id: integer (int64)  
+  - bid_id: integer (int64)  
+  - ask_account_id: integer (int64)  
+  - bid_account_id: integer (int64)  
+  - is_maker_ask: boolean (boolean)  
+  - block_height: integer (int64)  
+  - timestamp: integer (int64)  
+  - taker_fee: integer (int32)  
+  - taker_position_size_before: string  
+  - taker_entry_quote_before: string  
+  - taker_initial_margin_fraction_before: integer (uin16)  
+  - taker_position_sign_changed: boolean (boolean)  
+  - maker_fee: integer (int32)  
+  - maker_position_size_before: string  
+  - maker_entry_quote_before: string  
+  - maker_initial_margin_fraction_before: integer (uin16)  
+  - maker_position_sign_changed: boolean (boolean)  
+  - transaction_time: integer (int64)  
+  - bid_account_pnl: string  Realized PnL for the queried account index, triggered by reducing a short position
+  - ask_account_pnl: string  Realized PnL for the queried account index, triggered by reducing a long position, or a spot position
+  - ask_client_id: integer (int64)  
+  - bid_client_id: integer (int64)  
+  - ask_client_id_str: string  
+  - bid_client_id_str: string  
+  - ask_id_str: string  
+  - bid_id_str: string  
+  - trade_id_str: string  
+  - integrator_maker_fee: integer (int32)  
+  - integrator_maker_fee_collector_index: integer (int64)  
+  - integrator_taker_fee: integer (int32)  
+  - integrator_taker_fee_collector_index: integer (int64)  
+  - taker_allocated_margin_usdc_before: integer (int64)  
+  - taker_allocated_margin_usdc_after: integer (int64)  
+  - maker_allocated_margin_usdc_before: integer (int64)  
+  - maker_allocated_margin_usdc_after: integer (int64)  
+  - bid_order_version: integer (int64)  
+  - ask_order_version: integer (int64)  
+  - market_symbol: string  
+  - market_kind: string  
+
+SCHEMA OrderBookDetails required=['code', 'order_book_details', 'spot_order_book_details']
+  - code: integer (int32)  
+  - message: string  
+  - order_book_details: array[#/components/schemas/PerpsOrderBookDetail]  
+  - spot_order_book_details: array[#/components/schemas/SpotOrderBookDetail]  
+
+SCHEMA PerpsOrderBookDetail required=['symbol', 'market_id', 'market_type', 'base_asset_id', 'quote_asset_id', 'status', 'taker_fee', 'is_taker_fee_enabled', 'maker_fee', 'is_maker_fee_enabled', 'liquidation_fee', 'min_base_amount', 'min_quote_amount', 'order_quote_limit', 'supported_size_decimals', 'supported_price_decimals', 'supported_quote_decimals', 'created_at', 'multiplier', 'size_decimals', 'price_decimals', 'quote_multiplier', 'default_initial_margin_fraction', 'min_initial_margin_fraction', 'maintenance_margin_fraction', 'closeout_margin_fraction', 'mark_price', 'index_price', 'last_trade_price', 'daily_trades_count', 'daily_base_token_volume', 'daily_quote_token_volume', 'daily_price_low', 'daily_price_high', 'daily_price_change', 'open_interest', 'daily_chart', 'market_config', 'strategy_index', 'market_flags', 'funding_premium_multiplier', 'funding_clamp_small', 'funding_clamp_big', 'base_interest_rate', 'start_timestamp', 'end_timestamp', 'settlement_type', 'settlement_price', 'settlement_cap', 'outcome', 'default_price', 'operator_account_index', 'is_frozen']
+  - symbol: string  
+  - market_id: integer (int16)  
+  - market_type: string  
+  - base_asset_id: integer (int16)  
+  - quote_asset_id: integer (int16)  
+  - status: string  
+  - taker_fee: string  
+  - maker_fee: string  
+  - liquidation_fee: string  
+  - min_base_amount: string  
+  - min_quote_amount: string  
+  - supported_size_decimals: integer (uint8)  
+  - supported_price_decimals: integer (uint8)  
+  - supported_quote_decimals: integer (uint8)  
+  - order_quote_limit: string  
+  - size_decimals: integer (uint8)  
+  - price_decimals: integer (uint8)  
+  - quote_multiplier: integer (int64)  
+  - default_initial_margin_fraction: integer (uin16)  
+  - min_initial_margin_fraction: integer (uin16)  
+  - maintenance_margin_fraction: integer (uin16)  
+  - closeout_margin_fraction: integer (uin16)  
+  - last_trade_price: number (double)  
+  - daily_trades_count: integer (int64)  
+  - daily_base_token_volume: number (double)  
+  - daily_quote_token_volume: number (double)  
+  - daily_price_low: number (double)  
+  - daily_price_high: number (double)  
+  - daily_price_change: number (double)  
+  - open_interest: number (double)  
+  - daily_chart: object  
+  - market_config: #/components/schemas/MarketConfig  
+  - strategy_index: integer (uint8)  
+  - is_maker_fee_enabled: boolean  
+  - is_taker_fee_enabled: boolean  
+  - funding_clamp_small: string  
+  - funding_clamp_big: string  
+  - base_interest_rate: string  
+  - created_at: string  
+  - mark_price: string  
+  - index_price: string  
+  - multiplier: string  
+  - market_flags: integer (int64)  
+  - funding_premium_multiplier: integer (uin16)  
+  - start_timestamp: integer (int64)  
+  - end_timestamp: integer (int64)  
+  - settlement_type: integer (int32)  
+  - settlement_price: integer (int32)  
+  - settlement_cap: integer (int32)  
+  - outcome: integer (int32)  
+  - default_price: integer (int32)  
+  - operator_account_index: integer (int64)  
+  - is_frozen: boolean  
+

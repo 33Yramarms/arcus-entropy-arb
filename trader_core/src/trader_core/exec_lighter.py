@@ -22,8 +22,10 @@ pure-Python library. This module therefore talks only to an injectable :class:`L
   the source of truth; an OMS-persisted ``order.nonce`` / ``cancel_nonce`` is used only
   when it equals the venue next nonce, otherwise it is overwritten so OMS can reconcile.
   ``--dry-run-sign`` uses per-slot local counters and never fetches.
-* Scheduled cancel-all uses a **separate, non-whitelisted** API-key slot (official 71003 rule)
-  and official ``NilMarketIndex`` 255 (all markets; not a real market id such as RH 4096).
+* Scheduled cancel-all uses official ``NilMarketIndex`` 255 (all markets; not a real market id such as RH 4096).
+  Dual-slot mode uses a **separate, non-whitelisted** DMS index (official 71003). Single-key mode
+  (``dms_key_index == api_key_index``) is allowed: trade and DMS share one lock and one nonce cache.
+  The operator must then use a **non-whitelisted** key, or 71003 will still reject TxType 16.
 
 ``dry_run=True`` builds the unsigned payload and calls the injected signer locally; it never opens a socket.
 """
@@ -45,8 +47,9 @@ from trader_core.exec_base import (DEFAULT_LIGHTER_PROFILE, BusinessRejectError,
                                    validate_lighter_api_key_index)
 from trader_core.lighter_rest import (find_order, parse_balances, parse_next_nonce, parse_positions)
 from trader_core.models import Side, VenueId
-from trader_core.oms import (EventKind, ExchangeEvent, FillReport, LIGHTER_MAX_NONCE, OrderSnapshot, TimeInForce,
-                             VenueOrderState)
+from trader_core.oms import (EventKind, ExchangeEvent, FillReport, LIGHTER_MAX_NONCE,
+                             LIGHTER_MAX_ORDER_EXPIRY_PERIOD_MS, LIGHTER_MIN_ORDER_EXPIRY_PERIOD_MS,
+                             LIGHTER_NIL_ORDER_EXPIRY, OrderSnapshot, TimeInForce, VenueOrderState)
 from trader_core.registry import InstrumentRegistry
 
 TESTNET_REST = DEFAULT_LIGHTER_PROFILE.rest_url
@@ -283,13 +286,14 @@ class LighterExecution:
         guard.check_bound_endpoints(self.venue, rest_url, ws_url, chain_id)
         validate_lighter_api_key_index(api_key_index, name="api_key_index")
         validate_lighter_api_key_index(dms_key_index, name="dms_key_index")
-        if dms_key_index == api_key_index:
-            raise ValueError("Lighter dms_key_index must differ from api_key_index (official 71003 rule)")
+        # Equal indexes are single-key mode: one non-whitelisted key signs both orders and
+        # cancel-all (official 71003 is then an operator precondition, not a constructor check).
         self.guard, self.clock, self.registry = guard, clock, registry
         self.signer = signer
         self.account_index = account_index
         self.api_key_index = api_key_index
         self.dms_key_index = dms_key_index
+        self.single_key_mode = dms_key_index == api_key_index
         self.profile = bound
         self.rest_url, self.ws_url, self.chain_id = rest_url.rstrip("/"), ws_url, chain_id
         self.dry_run = dry_run
@@ -297,13 +301,12 @@ class LighterExecution:
         self._session: Any = None
         self._events: list[ExchangeEvent] = []
         self.signed: list[dict[str, Any]] = []
-        # Per-key-slot next nonce (trade vs DMS are independent). Missing key => not yet fetched
-        # (live) or not yet started (dry-run local counter).
+        # Per-key-index next nonce and lock. Equal trade/DMS indexes share one lock and one
+        # counter so a single slot cannot race on nonce.
         self._nonce_next: dict[int, int] = {}
-        self._nonce_locks: dict[int, asyncio.Lock] = {
-            self.api_key_index: asyncio.Lock(),
-            self.dms_key_index: asyncio.Lock(),
-        }
+        self._nonce_locks: dict[int, asyncio.Lock] = {self.api_key_index: asyncio.Lock()}
+        if self.dms_key_index not in self._nonce_locks:
+            self._nonce_locks[self.dms_key_index] = asyncio.Lock()
 
     def __repr__(self) -> str:
         return f"LighterExecution(dry_run={self.dry_run}, chain_id={self.chain_id}, rest={self.rest_url!r})"
@@ -329,17 +332,37 @@ class LighterExecution:
             raise BusinessRejectError(self.venue, f"nonce {order.nonce} outside 0..2^48-1")
         return order.nonce, order.client_order_index
 
+
+    def _guard_order_expiry(self, order: OrderSnapshot) -> int:
+        """IOC / market must use NilOrderExpiry (0). Other TIFs: official inclusive
+        ``[now + 5 min, now + 30 days]`` (injected clock, integer ms)."""
+        if order.request.tif is TimeInForce.IOC:
+            return LIGHTER_NIL_ORDER_EXPIRY
+        expiry = int(order.request.expiry_ms)
+        now = self.clock.now_ms()
+        lo = now + LIGHTER_MIN_ORDER_EXPIRY_PERIOD_MS
+        hi = now + LIGHTER_MAX_ORDER_EXPIRY_PERIOD_MS
+        if not lo <= expiry <= hi:
+            raise BusinessRejectError(
+                self.venue,
+                f"order_expiry {expiry} outside official inclusive window [{lo}, {hi}] ms "
+                f"(now+5min .. now+30d)",
+                code=21711,
+            )
+        return expiry
+
     def sign_create(self, order: OrderSnapshot) -> dict[str, Any]:
         nonce, coi = self._require_nonce(order)
         if order.request.tif is TimeInForce.FOK:
             raise BusinessRejectError(self.venue, "Lighter has no FOK time-in-force")
         base, px = self._ints(order)
+        order_expiry = self._guard_order_expiry(order)
         tx_info = self.signer.sign_create_order(
             market_index=self._market(order), client_order_index=coi, base_amount=base, price=px,
             is_ask=0 if order.request.side is Side.BUY else 1,
             order_type=ORDER_TYPE_LIMIT, time_in_force=TIF_WIRE[order.request.tif],
             reduce_only=1 if order.request.reduce_only else 0, trigger_price=0,
-            order_expiry=0 if order.request.tif is TimeInForce.IOC else int(order.request.expiry_ms),
+            order_expiry=order_expiry,
             nonce=nonce, api_key_index=self.api_key_index, account_index=self.account_index,
         )
         rec = {"txType": TX_L2_CREATE_ORDER, "txInfo": tx_info, "nonce": nonce, "client_order_index": coi}

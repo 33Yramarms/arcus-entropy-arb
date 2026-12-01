@@ -787,17 +787,26 @@ class OrderManager:
         return self._transition(o, dst, "reconciled: working", exchange_order_id=vs.exchange_order_id)
 
 
+# Official lighter-go c2986f02 types/txtypes/constants.go (ms). Inclusive period window.
+# SDK Validate() only checks NilOrderExpiry vs non-nil; the API/sequencer enforces the period
+# (error 21711 AppErrInvalidOrderExpiry). WASM defaults orderExpiry==-1 to now+28 days.
+LIGHTER_NIL_ORDER_EXPIRY = 0
+LIGHTER_MIN_ORDER_EXPIRY_PERIOD_MS = 300_000                 # MinOrderExpiryPeriod: 5 minutes
+LIGHTER_MAX_ORDER_EXPIRY_PERIOD_MS = 30 * 86_400_000         # MaxOrderExpiryPeriod: 30 days
+LIGHTER_SAFE_ORDER_EXPIRY_PERIOD_MS = 28 * 86_400_000        # official WASM default; coordinator/smoke cap
+
+
 def lighter_order_expiry(tif: TimeInForce, now_ms: int, ahead_ms: int = 600_000) -> int:
-    """Lighter ``orderExpiry``: 0 for IOC / market orders; GTT / post-only need a Unix-ms timestamp between 5 minutes
-    and 30 days ahead (Lighter integration-guide "Order parameters" table). Default 10 minutes ahead."""
+    """Lighter ``orderExpiry``: 0 (``NilOrderExpiry``) for IOC / market; otherwise Unix-ms in the official
+    inclusive window ``now + 5 min`` .. ``now + 30 days``. Default 10 minutes ahead."""
     if tif is TimeInForce.IOC:
-        return 0
-    if not 300_000 <= ahead_ms <= 30 * 86_400_000:
+        return LIGHTER_NIL_ORDER_EXPIRY
+    if not LIGHTER_MIN_ORDER_EXPIRY_PERIOD_MS <= ahead_ms <= LIGHTER_MAX_ORDER_EXPIRY_PERIOD_MS:
         raise ValueError("Lighter orderExpiry must be 5 min .. 30 days ahead")
     return now_ms + ahead_ms
 
 
-__all__ = ["ARCUS_MIN_GTT_AHEAD_MS", "CURSOR_LIGHTER_COI", "CURSOR_LIGHTER_NONCE", "EventKind", "ExchangeEvent", "ExchangeGateway", "FillReport",
+__all__ = ["ARCUS_MIN_GTT_AHEAD_MS", "CURSOR_LIGHTER_COI", "LIGHTER_MAX_ORDER_EXPIRY_PERIOD_MS", "LIGHTER_MIN_ORDER_EXPIRY_PERIOD_MS", "LIGHTER_NIL_ORDER_EXPIRY", "LIGHTER_SAFE_ORDER_EXPIRY_PERIOD_MS", "CURSOR_LIGHTER_NONCE", "EventKind", "ExchangeEvent", "ExchangeGateway", "FillReport",
            "GroupRecord", "IllegalTransition", "LEGAL_TRANSITIONS", "LIGHTER_MAX_CLIENT_ORDER_INDEX", "LegRole",
            "MemoryOmsStore", "MonotonicAllocator", "NonceAllocator", "OmsConfig", "OmsStore", "OrderManager",
            "OrderRequest", "OrderSnapshot", "OrderStatus", "OrderType", "OrderUpdate", "PERSISTED_STATES",

@@ -19,18 +19,22 @@ from trader_core.oms import (LIGHTER_MAX_NONCE, LegRole, OrderRequest, OrderSnap
 D = Decimal
 
 
-def _order(*, nonce=1, coi=1, tif=TimeInForce.IOC) -> OrderSnapshot:
+def _order(*, nonce=1, coi=1, tif=TimeInForce.IOC, expiry_ms: int | None = None) -> OrderSnapshot:
     req = OrderRequest("i", "g", LegRole.PRIMARY, 0, 0, VenueId.LIGHTER, "BTC", "BTC", Side.SELL,
-                       D("0.001"), D("60000.0"), OrderType.LIMIT, tif, "r", expiry_ms=T0 + 600_000)
+                       D("0.001"), D("60000.0"), OrderType.LIMIT, tif, "r",
+                       expiry_ms=T0 + 600_000 if expiry_ms is None else expiry_ms)
     cid = make_client_order_id(req)
     return OrderSnapshot(cid, req, OrderStatus.RESERVED, D(0), D(0), D(0), T0, T0,
                          client_order_index=coi, nonce=nonce)
 
 
 def _exec(signer=None, **kw) -> LighterExecution:
+    kw.setdefault("account_index", 3)
+    kw.setdefault("api_key_index", 4)
+    kw.setdefault("dms_key_index", 5)
+    kw.setdefault("dry_run", True)
     return LighterExecution(EnvironmentGuard("testnet"), FakeClock(T0), make_registry(),
-                            signer=signer or RecordingSigner(), account_index=3, api_key_index=4,
-                            dms_key_index=5, dry_run=True, **kw)
+                            signer=signer or RecordingSigner(), **kw)
 
 
 def test_official_signer_stub_raises_without_loading_a_binary() -> None:
@@ -73,11 +77,12 @@ def test_schedule_cancel_uses_the_dms_key_slot() -> None:
     assert abort["timeInForce"] == 2
 
 
-def test_same_dms_and_order_key_refused_and_mainnet_host_refused() -> None:
-    with pytest.raises(ValueError, match="71003"):
-        LighterExecution(EnvironmentGuard("testnet"), FakeClock(T0), make_registry(),
-                         signer=RecordingSigner(), account_index=0, api_key_index=4, dms_key_index=4,
-                         dry_run=True)
+def test_same_dms_and_order_key_is_single_key_mode_and_mainnet_host_refused() -> None:
+    ad = LighterExecution(EnvironmentGuard("testnet"), FakeClock(T0), make_registry(),
+                          signer=RecordingSigner(), account_index=0, api_key_index=4, dms_key_index=4,
+                          dry_run=True)
+    assert ad.single_key_mode is True
+    assert list(ad._nonce_locks) == [4]
     with pytest.raises(EnvironmentViolation, match="MAINNET|not a documented"):
         LighterExecution(EnvironmentGuard("testnet"), FakeClock(T0), make_registry(),
                          signer=RecordingSigner(), account_index=0, api_key_index=4, dms_key_index=5,
@@ -450,3 +455,73 @@ def test_dry_run_nonce_uses_local_counters_and_does_not_fetch() -> None:
     asyncio.run(go())
     assert ad._nonce_next[4] == 9
     assert ad._nonce_next[5] == 1
+
+
+def test_sign_create_guards_official_order_expiry_window() -> None:
+    from trader_core.exec_base import BusinessRejectError
+    rec = RecordingSigner()
+    ad = _exec(rec)
+    day = 86_400_000
+    with pytest.raises(BusinessRejectError, match="21711|order_expiry") as ev:
+        ad.sign_create(_order(tif=TimeInForce.POST_ONLY, expiry_ms=T0 + 40 * day))
+    assert ev.value.code == 21711
+    packed = ad.sign_create(_order(tif=TimeInForce.POST_ONLY, expiry_ms=T0 + 28 * day))
+    assert rec.calls[-1][1]["order_expiry"] == T0 + 28 * day
+    assert packed["txType"] == TX_L2_CREATE_ORDER
+    with pytest.raises(BusinessRejectError, match="order_expiry"):
+        ad.sign_create(_order(tif=TimeInForce.POST_ONLY, expiry_ms=T0 + 299_999))
+    # inclusive official bounds: now+5min and now+30d
+    ad.sign_create(_order(coi=2, tif=TimeInForce.POST_ONLY, expiry_ms=T0 + 300_000))
+    ad.sign_create(_order(coi=3, tif=TimeInForce.POST_ONLY, expiry_ms=T0 + 30 * day))
+    ad.sign_create(_order(coi=4, tif=TimeInForce.IOC, expiry_ms=0))
+    assert rec.calls[-1][1]["order_expiry"] == 0
+    # IOC is forced to NilOrderExpiry even if the request carries a 40-day stamp
+    ad.sign_create(_order(coi=5, tif=TimeInForce.IOC, expiry_ms=T0 + 40 * day))
+    assert rec.calls[-1][1]["order_expiry"] == 0
+
+
+def test_single_key_mode_shares_lock_and_strictly_increasing_nonces() -> None:
+    rec = RecordingSigner()
+    ad = _exec(rec, dms_key_index=4)
+    assert ad.single_key_mode is True
+    assert list(ad._nonce_locks) == [4]
+    assert ad._nonce_locks[ad.api_key_index] is ad._nonce_locks[ad.dms_key_index]
+
+    async def go() -> None:
+        async def orders() -> None:
+            for i in range(4):
+                await ad.submit_order(_order(nonce=None, coi=i + 1, tif=TimeInForce.POST_ONLY))
+
+        async def dms() -> None:
+            for _ in range(4):
+                await ad.set_dead_man_switch(T0 + 360_000)
+
+        await asyncio.gather(orders(), dms())
+
+    asyncio.run(go())
+    nonces = [args["nonce"] for _name, args in rec.calls]
+    assert len(nonces) == 8
+    assert nonces == list(range(8))  # one shared counter, serialized, strictly increasing
+    assert {args["api_key_index"] for _name, args in rec.calls} == {4}
+
+
+def test_dual_key_mode_keeps_independent_nonce_locks() -> None:
+    rec = RecordingSigner()
+    ad = _exec(rec)  # 4 vs 5
+    assert ad.single_key_mode is False
+    assert ad._nonce_locks[4] is not ad._nonce_locks[5]
+
+    async def go() -> None:
+        await ad.submit_order(_order(nonce=None, coi=1, tif=TimeInForce.POST_ONLY))
+        await ad.set_dead_man_switch(T0 + 360_000)
+        await ad.submit_order(_order(nonce=None, coi=2, tif=TimeInForce.POST_ONLY))
+
+    asyncio.run(go())
+    by_kind = {name: args["nonce"] for name, args in rec.calls}
+    assert by_kind["sign_create_order"] == 1  # last create on trade slot: 0 then 1
+    # reconstruct in call order
+    names = [name for name, _ in rec.calls]
+    nonces = [args["nonce"] for _, args in rec.calls]
+    assert names == ["sign_create_order", "sign_cancel_all_orders", "sign_create_order"]
+    assert nonces == [0, 0, 1]  # DMS starts at 0 independently of trade
+    assert [args["api_key_index"] for _, args in rec.calls] == [4, 5, 4]

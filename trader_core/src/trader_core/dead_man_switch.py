@@ -25,10 +25,10 @@ Behaviour (injectable :class:`~trader_core.clock.Clock`, integer ms):
 
 Lighter key slots: Lighter API keys can carry a MARKET WHITELIST; a whitelisted key may only act in its markets
 (error 71003 "api key with a market whitelist can only trade in its markets"). An account-wide cancel-all from such a
-key is therefore expected to be refused, so the Lighter switch MUST use its own dedicated key slot
-(``dms_key_slot``) that is never the order key slot (``order_key_slot``). :class:`DmsVenueConfig` refuses a missing or
-reused slot at construction. Official api-keys.md (Sprint 5B): a market-whitelisted key cannot set or abort a dead man's switch
-(error 71003); a separate non-whitelisted key IS required.
+key is therefore expected to be refused. Dual-slot mode uses a dedicated non-whitelisted ``dms_key_slot`` distinct
+from ``order_key_slot``. Single-key mode allows ``dms_key_slot == order_key_slot``; the operator must then use a
+**non-whitelisted** key, or official 71003 will still reject TxType 16. :class:`DmsVenueConfig` still requires a
+Lighter ``dms_key_slot`` to be set.
 """
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ class DmsVenueConfig:
     refresh_ms: int = DMS_REFRESH_MS
     window_ms: int = DMS_WINDOW_MS
     retry_ms: int = DMS_RETRY_MS
-    dms_key_slot: int | None = None           # Lighter: dedicated API key index for the switch (REQUIRED)
+    dms_key_slot: int | None = None           # Lighter: API key index for the switch (REQUIRED; may equal order slot)
     order_key_slot: int | None = None         # Lighter: API key index used for orders (may be market-whitelisted)
 
     def __post_init__(self) -> None:
@@ -83,10 +83,8 @@ class DmsVenueConfig:
             raise DmsConfigError(f"{self.venue.value} switch window {self.window_ms} ms outside [{lo}, {hi}] ms")
         if self.venue is VenueId.LIGHTER:
             if self.dms_key_slot is None:
-                raise DmsConfigError("Lighter needs a dedicated dms_key_slot (a market-whitelisted order key cannot "
-                                     "cancel account-wide: error 71003)")
-            if self.dms_key_slot == self.order_key_slot:
-                raise DmsConfigError("Lighter dms_key_slot must differ from order_key_slot (error 71003)")
+                raise DmsConfigError("Lighter needs a dms_key_slot (set it equal to order_key_slot for single-key "
+                                     "mode; that key must not be market-whitelisted or official 71003 applies)")
         for slot in (self.dms_key_slot, self.order_key_slot):
             if slot is not None and (not isinstance(slot, int) or isinstance(slot, bool) or slot < 0):
                 raise DmsConfigError("key slots are non-negative ints")
@@ -96,8 +94,11 @@ class DmsVenueConfig:
 def lighter_dms_config(*, dms_key_slot: int, order_key_slot: int,
                        window_ms: int = 360_000, refresh_ms: int = 120_000,
                        retry_ms: int = 30_000) -> DmsVenueConfig:
-    """Lighter-legal dead man's switch timing (window >= 5 min). ``dms_key_slot`` must be a
-    non-whitelisted key, distinct from ``order_key_slot`` (official 71003 rule)."""
+    """Lighter-legal dead man's switch timing (window >= 5 min).
+
+    ``dms_key_slot`` may equal ``order_key_slot`` (single-key mode). In either mode the key that
+    signs TxType 16 must be non-whitelisted (official 71003 rule) — an operator precondition.
+    """
     return DmsVenueConfig(VenueId.LIGHTER, refresh_ms=refresh_ms, window_ms=window_ms, retry_ms=retry_ms,
                           dms_key_slot=dms_key_slot, order_key_slot=order_key_slot)
 

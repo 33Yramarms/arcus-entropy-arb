@@ -15,13 +15,14 @@ const (
 )
 
 type config struct {
-	Listen       string // "127.0.0.1:port" or "unix:///abs/path.sock"
-	ChainID      uint32
-	AccountIndex int64
-	TradeKeyHex  string
-	TradeIndex   uint8
-	DMSKeyHex    string
-	DMSIndex     uint8
+	Listen        string // "127.0.0.1:port" or "unix:///abs/path.sock"
+	ChainID       uint32
+	AccountIndex  int64
+	TradeKeyHex   string
+	TradeIndex    uint8
+	DMSKeyHex     string
+	DMSIndex      uint8
+	SingleKeyMode bool
 }
 
 func envMap(pairs []string) map[string]string {
@@ -67,9 +68,6 @@ func loadConfig(env map[string]string) (config, error) {
 		return cfg, fmt.Errorf("missing trade key material in LIGHTER_SIGNER_API_SK (or LIGHTER_TESTNET_API_SK)")
 	}
 	cfg.DMSKeyHex = firstEnv(env, "LIGHTER_SIGNER_DMS_SK", "LIGHTER_TESTNET_DMS_SK")
-	if cfg.DMSKeyHex == "" {
-		return cfg, fmt.Errorf("missing DMS key material in LIGHTER_SIGNER_DMS_SK (or LIGHTER_TESTNET_DMS_SK)")
-	}
 	acctRaw := firstEnv(env, "LIGHTER_SIGNER_ACCOUNT_INDEX", "LIGHTER_TESTNET_ACCOUNT_INDEX")
 	if acctRaw == "" {
 		return cfg, fmt.Errorf("missing LIGHTER_SIGNER_ACCOUNT_INDEX")
@@ -83,32 +81,95 @@ func loadConfig(env map[string]string) (config, error) {
 	if err != nil {
 		return cfg, err
 	}
-	dmsIdx, err := parseAPIKeyIndex(env, "LIGHTER_SIGNER_DMS_KEY_INDEX", "LIGHTER_TESTNET_DMS_KEY_INDEX")
+	cfg.TradeIndex = tradeIdx
+	dmsIdx, dmsIdxSet, err := parseOptionalAPIKeyIndex(env, "LIGHTER_SIGNER_DMS_KEY_INDEX", "LIGHTER_TESTNET_DMS_KEY_INDEX")
 	if err != nil {
 		return cfg, err
 	}
-	if tradeIdx == dmsIdx {
-		return cfg, fmt.Errorf("trade and DMS key indexes must be distinct (both are %d)", tradeIdx)
+	if err := applyDMSMode(&cfg, dmsIdx, dmsIdxSet); err != nil {
+		return cfg, err
 	}
-	cfg.TradeIndex = tradeIdx
-	cfg.DMSIndex = dmsIdx
 	return cfg, nil
 }
 
+// applyDMSMode chooses single-key vs dual-slot mode.
+//
+// Rules:
+//   - no DMS SK and no DMS index → single-key (trade slot handles every kind)
+//   - no DMS SK, DMS index == trade index → single-key
+//   - no DMS SK, DMS index != trade index → refuse (index without material)
+//   - DMS SK set, no DMS index → refuse (material without index)
+//   - DMS SK set, index == trade, same key material → single-key
+//   - DMS SK set, index == trade, different key material → refuse
+//   - DMS SK set, distinct allowed index → dual-slot
+func applyDMSMode(cfg *config, dmsIdx uint8, dmsIdxSet bool) error {
+	dmsKey := cfg.DMSKeyHex
+	tradeIdx := cfg.TradeIndex
+	switch {
+	case dmsKey == "" && !dmsIdxSet:
+		return enterSingleKey(cfg)
+	case dmsKey == "" && dmsIdxSet:
+		if dmsIdx == tradeIdx {
+			return enterSingleKey(cfg)
+		}
+		return fmt.Errorf("LIGHTER_SIGNER_DMS_KEY_INDEX is set to %d without LIGHTER_SIGNER_DMS_SK (or LIGHTER_TESTNET_DMS_SK); omit the index for single-key mode or provide the DMS key for dual-slot mode", dmsIdx)
+	case dmsKey != "" && !dmsIdxSet:
+		return fmt.Errorf("LIGHTER_SIGNER_DMS_SK is set but LIGHTER_SIGNER_DMS_KEY_INDEX is missing; provide a distinct allowed index for dual-slot mode, or omit the DMS key for single-key mode")
+	default:
+		if dmsIdx == tradeIdx {
+			if sameKeyMaterial(dmsKey, cfg.TradeKeyHex) {
+				return enterSingleKey(cfg)
+			}
+			return fmt.Errorf("LIGHTER_SIGNER_DMS_KEY_INDEX equals the trade index but the key material differs; one API-key index can hold only one key. Use one key (single-key mode) or two distinct indexes (dual-slot mode)")
+		}
+		cfg.SingleKeyMode = false
+		cfg.DMSIndex = dmsIdx
+		cfg.DMSKeyHex = dmsKey
+		return nil
+	}
+}
+
+func enterSingleKey(cfg *config) error {
+	cfg.SingleKeyMode = true
+	cfg.DMSIndex = cfg.TradeIndex
+	cfg.DMSKeyHex = cfg.TradeKeyHex
+	return nil
+}
+
+func sameKeyMaterial(a, b string) bool {
+	return normalizeKeyHex(a) == normalizeKeyHex(b)
+}
+
+func normalizeKeyHex(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	return strings.TrimPrefix(s, "0x")
+}
+
 func parseAPIKeyIndex(env map[string]string, key, alt string) (uint8, error) {
+	idx, set, err := parseOptionalAPIKeyIndex(env, key, alt)
+	if err != nil {
+		return 0, err
+	}
+	if !set {
+		return 0, fmt.Errorf("missing %s", key)
+	}
+	return idx, nil
+}
+
+func parseOptionalAPIKeyIndex(env map[string]string, key, alt string) (uint8, bool, error) {
 	idxRaw := firstEnv(env, key, alt)
 	if idxRaw == "" {
-		return 0, fmt.Errorf("missing %s", key)
+		return 0, false, nil
 	}
 	idx, err := strconv.ParseUint(idxRaw, 10, 8)
 	if err != nil {
-		return 0, fmt.Errorf("%s must be an integer 0-255", key)
+		return 0, true, fmt.Errorf("%s must be an integer 0-255", key)
 	}
 	// Reserved-index policy is also enforced by the Python adapter; refuse the same set here.
 	if !allowedAPIKeyIndex(uint8(idx)) {
-		return 0, fmt.Errorf("%s %d is reserved (allowed 4-156 or 158-254)", key, idx)
+		return 0, true, fmt.Errorf("%s %d is reserved (allowed 4-156 or 158-254)", key, idx)
 	}
-	return uint8(idx), nil
+	return uint8(idx), true, nil
 }
 
 func allowedAPIKeyIndex(idx uint8) bool {

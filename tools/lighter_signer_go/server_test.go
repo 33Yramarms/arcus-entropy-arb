@@ -30,13 +30,14 @@ func testKeyHex(t *testing.T) string {
 func testService(t *testing.T) *signerService {
 	t.Helper()
 	cfg := config{
-		Listen:       "127.0.0.1:0",
-		ChainID:      LockedChainID,
-		TradeKeyHex:  testKeyHex(t),
-		TradeIndex:   4,
-		DMSKeyHex:    testKeyHex(t),
-		DMSIndex:     5,
-		AccountIndex: 1,
+		Listen:        "127.0.0.1:0",
+		ChainID:       LockedChainID,
+		TradeKeyHex:   testKeyHex(t),
+		TradeIndex:    4,
+		DMSKeyHex:     testKeyHex(t),
+		DMSIndex:      5,
+		AccountIndex:  1,
+		SingleKeyMode: false,
 	}
 	svc, err := newService(cfg, log.New(io.Discard, "", 0))
 	if err != nil {
@@ -162,6 +163,9 @@ func TestHealthAndWrongIndex(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), `"tradeKeyIndex":4`) || !strings.Contains(rec.Body.String(), `"dmsKeyIndex":5`) {
 		t.Fatalf("health should report both slots: %s", rec.Body.String())
 	}
+	if !strings.Contains(rec.Body.String(), `"singleKeyMode":false`) {
+		t.Fatalf("dual health should report singleKeyMode=false: %s", rec.Body.String())
+	}
 	// index 6 is not a loaded slot
 	mismatch := postJSON(t, svc.routes(), "/v1/auth-token", map[string]any{
 		"deadline_unix": time.Now().Add(time.Hour).Unix(),
@@ -208,5 +212,82 @@ func TestSlotRoutingRejectsCrossUse(t *testing.T) {
 	})
 	if all.Code == 200 || !strings.Contains(all.Body.String(), "DMS key slot") {
 		t.Fatalf("cancel-all on trade slot should be refused: %d %s", all.Code, all.Body.String())
+	}
+}
+
+func testServiceSingleKey(t *testing.T) *signerService {
+	t.Helper()
+	key := testKeyHex(t)
+	cfg := config{
+		Listen:        "127.0.0.1:0",
+		ChainID:       LockedChainID,
+		TradeKeyHex:   key,
+		TradeIndex:    4,
+		DMSKeyHex:     key,
+		DMSIndex:      4,
+		AccountIndex:  1,
+		SingleKeyMode: true,
+	}
+	svc, err := newService(cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("newService single-key: %v", err)
+	}
+	if svc.trade != svc.dms {
+		t.Fatal("single-key mode should alias the DMS client to the trade client")
+	}
+	return svc
+}
+
+func TestSingleKeyModeSignsAllKindsOnTradeIndex(t *testing.T) {
+	svc := testServiceSingleKey(t)
+	h := svc.routes()
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"singleKeyMode":true`) {
+		t.Fatalf("health: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"tradeKeyIndex":4`) || !strings.Contains(rec.Body.String(), `"dmsKeyIndex":4`) {
+		t.Fatalf("health indexes: %s", rec.Body.String())
+	}
+
+	create := postJSON(t, h, "/v1/sign/create-order", map[string]any{
+		"market_index": 4096, "client_order_index": 7, "base_amount": 100, "price": 604649,
+		"is_ask": 1, "order_type": 0, "time_in_force": 0, "reduce_only": 0,
+		"trigger_price": 0, "order_expiry": 0, "nonce": int64(1),
+		"api_key_index": 4, "account_index": 1, "chain_id": 300,
+	})
+	if create.Code != 200 {
+		t.Fatalf("create: %d %s", create.Code, create.Body.String())
+	}
+	cancel := postJSON(t, h, "/v1/sign/cancel-order", map[string]any{
+		"market_index": 4096, "order_index": 7, "nonce": int64(2),
+		"api_key_index": 4, "account_index": 1,
+	})
+	if cancel.Code != 200 {
+		t.Fatalf("cancel: %d %s", cancel.Code, cancel.Body.String())
+	}
+	all := postJSON(t, h, "/v1/sign/cancel-all", map[string]any{
+		"time_in_force": 1, "time": time.Now().Add(6 * time.Minute).UnixMilli(),
+		"cancel_all_market_index": 255, "nonce": int64(3),
+		"api_key_index": 4, "account_index": 1,
+	})
+	if all.Code != 200 {
+		t.Fatalf("cancel-all on trade index in single-key mode: %d %s", all.Code, all.Body.String())
+	}
+	auth := postJSON(t, h, "/v1/auth-token", map[string]any{
+		"deadline_unix": time.Now().Add(time.Hour).Unix(),
+		"api_key_index": 4, "account_index": 1,
+	})
+	if auth.Code != 200 {
+		t.Fatalf("auth: %d %s", auth.Code, auth.Body.String())
+	}
+	bad := postJSON(t, h, "/v1/sign/cancel-all", map[string]any{
+		"time_in_force": 1, "time": time.Now().Add(6 * time.Minute).UnixMilli(),
+		"cancel_all_market_index": 255, "nonce": int64(4),
+		"api_key_index": 5, "account_index": 1,
+	})
+	if bad.Code == 200 || !strings.Contains(bad.Body.String(), "not a loaded slot") {
+		t.Fatalf("unloaded index in single-key mode should be refused: %d %s", bad.Code, bad.Body.String())
 	}
 }

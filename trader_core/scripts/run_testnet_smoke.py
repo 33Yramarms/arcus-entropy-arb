@@ -62,7 +62,8 @@ from trader_core.exec_lighter import (TESTNET_CHAIN_ID, TESTNET_REST as L_REST, 
 from trader_core.lighter_rest import (market_spec_for_symbol, mid_from_top, parse_order_book_details,  # noqa: E402
                                       parse_order_book_top)
 from trader_core.models import Side, VenueId  # noqa: E402
-from trader_core.oms import OrderRequest, OrderSnapshot, OrderStatus, OrderType, TimeInForce, LegRole  # noqa: E402
+from trader_core.oms import (LIGHTER_SAFE_ORDER_EXPIRY_PERIOD_MS, OrderRequest, OrderSnapshot,  # noqa: E402
+                             OrderStatus, OrderType, TimeInForce, LegRole)  # noqa: E402
 from trader_core.registry_sync import (load_config, parse_arcus_specs, parse_lighter_specs,  # noqa: E402
                                        registry_from_config)
 
@@ -113,12 +114,22 @@ def env(name: str, default: str | None = None) -> str:
     return v
 
 
+def _smoke_expiry_ms(venue: VenueId, tif: TimeInForce, clock_ms: int) -> int:
+    """Per-venue dummy expiry. Arcus stays now+40d (>= 30d min). Lighter non-IOC uses the
+    official WASM default now+28d, inside [now+5min, now+28d]; IOC uses NilOrderExpiry 0."""
+    if venue is VenueId.LIGHTER:
+        if tif is TimeInForce.IOC:
+            return 0
+        return clock_ms + LIGHTER_SAFE_ORDER_EXPIRY_PERIOD_MS
+    return clock_ms + 40 * 86_400_000
+
+
 def build_dummy_order(venue: VenueId, symbol: str, native: str, qty: Decimal, price: Decimal,
                       clock_ms: int, *, tif: TimeInForce = TimeInForce.POST_ONLY) -> OrderSnapshot:
     req = OrderRequest(intent_id="smoke-1", group_id="smoke-1", role=LegRole.PRIMARY, leg=0, attempt=0,
                        venue=venue, canonical_symbol=symbol, native_symbol=native, side=Side.BUY,
                        qty=qty, price=price, order_type=OrderType.LIMIT, tif=tif, risk_ref="smoke",
-                       expiry_ms=clock_ms + 40 * 86_400_000)
+                       expiry_ms=_smoke_expiry_ms(venue, tif, clock_ms))
     # client id is allocated like the OMS does for a dry run (not persisted)
     from trader_core.oms import make_client_order_id
     cid = make_client_order_id(req)
@@ -390,8 +401,11 @@ def main(argv: list[str] | None = None) -> int:
                 rest_url=HL_REST, ws_url=HL_WS, dry_run=dry)
             windows[v] = DmsVenueConfig(v).window_ms
         else:
-            cfg = lighter_dms_config(dms_key_slot=int(os.environ.get("LIGHTER_TESTNET_DMS_KEY_INDEX", "5")),
-                                     order_key_slot=int(os.environ.get("LIGHTER_TESTNET_API_KEY_INDEX", "4")))
+            trade_idx = int(os.environ.get("LIGHTER_TESTNET_API_KEY_INDEX", "4"))
+            dms_raw = os.environ.get("LIGHTER_TESTNET_DMS_KEY_INDEX", "").strip()
+            # Unset DMS index defaults to the trade index (single-key mode).
+            dms_idx = int(dms_raw) if dms_raw else trade_idx
+            cfg = lighter_dms_config(dms_key_slot=dms_idx, order_key_slot=trade_idx)
             signer: Any
             if dry:
                 signer = RecordingSigner()

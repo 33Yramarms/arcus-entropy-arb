@@ -257,9 +257,28 @@ def test_single_writer_guard() -> None:
 
 
 def test_lighter_order_expiry_rules() -> None:
+    from trader_core.oms import (LIGHTER_MAX_ORDER_EXPIRY_PERIOD_MS, LIGHTER_MIN_ORDER_EXPIRY_PERIOD_MS,
+                                 LIGHTER_SAFE_ORDER_EXPIRY_PERIOD_MS)
     assert lighter_order_expiry(TimeInForce.IOC, T0) == 0
     assert lighter_order_expiry(TimeInForce.GTT, T0) == T0 + 600_000
+    assert lighter_order_expiry(TimeInForce.POST_ONLY, T0, ahead_ms=LIGHTER_MIN_ORDER_EXPIRY_PERIOD_MS) == T0 + 300_000
+    assert lighter_order_expiry(TimeInForce.GTT, T0, ahead_ms=LIGHTER_SAFE_ORDER_EXPIRY_PERIOD_MS) == T0 + 28 * 86_400_000
+    assert lighter_order_expiry(TimeInForce.GTT, T0, ahead_ms=LIGHTER_MAX_ORDER_EXPIRY_PERIOD_MS) == T0 + 30 * 86_400_000
     with pytest.raises(ValueError):
         lighter_order_expiry(TimeInForce.POST_ONLY, T0, ahead_ms=299_999)
     with pytest.raises(ValueError):
         lighter_order_expiry(TimeInForce.GTT, T0, ahead_ms=30 * 86_400_000 + 1)
+
+
+def test_coordinator_lighter_expiry_ahead_stays_in_safe_window() -> None:
+    from trader_core.coordinator import CoordinatorConfig
+    from trader_core.oms import LIGHTER_MIN_ORDER_EXPIRY_PERIOD_MS, LIGHTER_SAFE_ORDER_EXPIRY_PERIOD_MS
+    assert CoordinatorConfig().lighter_expiry_ahead_ms == 600_000
+    CoordinatorConfig(lighter_expiry_ahead_ms=LIGHTER_MIN_ORDER_EXPIRY_PERIOD_MS)
+    CoordinatorConfig(lighter_expiry_ahead_ms=LIGHTER_SAFE_ORDER_EXPIRY_PERIOD_MS)
+    with pytest.raises(ValueError, match="28 days"):
+        CoordinatorConfig(lighter_expiry_ahead_ms=299_999)
+    with pytest.raises(ValueError, match="28 days"):
+        CoordinatorConfig(lighter_expiry_ahead_ms=LIGHTER_SAFE_ORDER_EXPIRY_PERIOD_MS + 1)
+    with pytest.raises(ValueError, match="28 days"):
+        CoordinatorConfig(lighter_expiry_ahead_ms=40 * 86_400_000)

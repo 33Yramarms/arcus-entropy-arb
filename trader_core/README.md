@@ -171,19 +171,28 @@ go test ./...
 go vet ./...
 go build -o /tmp/lighter-signer .
 
-# 3. Start ONE process with both key slots (trade index 4 + DMS index 5).
-#    Keys from the environment only; never log them. Indexes must be distinct
-#    and outside the reserved set 0-3 / 157 / 255.
-#    Copy trader_core/.env.example to trader_core/.env and fill real testnet secrets locally.
+# 3a. Single-key mode (one registered, NON-WHITELISTED key — official 71003 precondition).
+#     Omit LIGHTER_SIGNER_DMS_SK and LIGHTER_SIGNER_DMS_KEY_INDEX (or set the index
+#     equal to the trade index). /health reports "singleKeyMode": true.
+#     Keys from the environment only; never log them. Index must be outside 0-3 / 157 / 255.
+#     Copy trader_core/.env.example to trader_core/.env and fill real testnet secrets locally.
 set -a && source ../../trader_core/.env && set +a
 export LIGHTER_SIGNER_API_SK="$LIGHTER_TESTNET_API_SK"
 export LIGHTER_SIGNER_API_KEY_INDEX="${LIGHTER_TESTNET_API_KEY_INDEX:-4}"
-export LIGHTER_SIGNER_DMS_SK="$LIGHTER_TESTNET_DMS_SK"
-export LIGHTER_SIGNER_DMS_KEY_INDEX="${LIGHTER_TESTNET_DMS_KEY_INDEX:-5}"
+unset LIGHTER_SIGNER_DMS_SK LIGHTER_TESTNET_DMS_SK
+unset LIGHTER_SIGNER_DMS_KEY_INDEX LIGHTER_TESTNET_DMS_KEY_INDEX
 export LIGHTER_SIGNER_ACCOUNT_INDEX="$LIGHTER_TESTNET_ACCOUNT_INDEX"
 export LIGHTER_SIGNER_CHAIN_ID=300          # optional; anything but 300 (incl. 304 / 466324) is refused
 export LIGHTER_SIGNER_LISTEN=127.0.0.1:18080
 /tmp/lighter-signer
+# curl -s http://127.0.0.1:18080/health
+#   -> {"ok":true,"chainId":300,"dmsKeyIndex":4,"singleKeyMode":true,"tradeKeyIndex":4}
+
+# 3b. Dual-slot mode (trade index 4 + a distinct NON-WHITELISTED DMS index 5):
+# export LIGHTER_SIGNER_DMS_SK="$LIGHTER_TESTNET_DMS_SK"
+# export LIGHTER_SIGNER_DMS_KEY_INDEX="${LIGHTER_TESTNET_DMS_KEY_INDEX:-5}"
+# /tmp/lighter-signer
+
 # Unix socket alternative:
 #   export LIGHTER_SIGNER_LISTEN=unix:///tmp/lighter-signer.sock
 #   /tmp/lighter-signer
@@ -193,12 +202,14 @@ export LIGHTER_SIGNER_LISTEN=127.0.0.1:18080
 export LIGHTER_SIGNER_URL=http://127.0.0.1:18080
 ```
 
-The single process holds both slots. Requests are routed by `api_key_index`.
-TxType 16 (cancel-all / scheduleCancel) is hard-refused on the trade slot; create/cancel
-order is hard-refused on the DMS slot (official error 71003). `CreateAuthToken` may be
-minted on either loaded slot (the official token is bound to that API key index); when
-the request omits `api_key_index` the trade slot is the default. The smoke path sends
-index 4 for phases 1/2/3 trading and index 5 for `--test-dms-kill` / scheduleCancel, via
+In single-key mode the trade slot also signs create, cancel, cancel-all, and auth.
+The one key must not be market-whitelisted or official 71003 will reject TxType 16.
+In dual-slot mode requests are routed by `api_key_index`: TxType 16 is hard-refused
+on the trade slot; create/cancel order is hard-refused on the DMS slot. `CreateAuthToken`
+may be minted on either loaded slot (the official token is bound to that API key index);
+when the request omits `api_key_index` the trade slot is the default. The smoke path
+uses `LIGHTER_TESTNET_API_KEY_INDEX` for phases 1/2/3 and `LIGHTER_TESTNET_DMS_KEY_INDEX`
+(defaulting to the trade index when unset) for `--test-dms-kill` / scheduleCancel, via
 `LocalHttpLighterSigner` when `LIGHTER_SIGNER_URL` is set.
 
 ### Smoke on green-poke-1
@@ -218,7 +229,7 @@ uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC -
 # Optional Hyperliquid public mid (testnet allMids) in the same dry-run:
 uv run python scripts/run_testnet_smoke.py --venues arcus,lighter,hyperliquid --symbol BTC --q-usd 20 --dry-run-sign --fetch-public-books
 
-# LIVE (operator only). Start the dual-slot Go signer first and export LIGHTER_SIGNER_URL.
+# LIVE (operator only). Start the Go signer first (single-key or dual-slot) and export LIGHTER_SIGNER_URL.
 # Phase 2/3 far prices are tick-aligned (buy floor / sell ceil) from each venue's TESTNET book
 # (Lighter RH orderBookOrders; Arcus WS baseline or official BBO; Hyperliquid testnet allMids).
 # Never a mainnet fallback.

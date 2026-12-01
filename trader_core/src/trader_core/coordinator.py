@@ -50,8 +50,9 @@ from trader_core.evaluator import vwap_for_base
 from trader_core.hl_format import format_price, format_size
 from trader_core.models import (ExecutionMode, Opportunity, Pair, RiskDecision, Side, TradeIntent, VenueHealth,
                                 VenueId)
-from trader_core.oms import (ARCUS_MIN_GTT_AHEAD_MS, GroupRecord, LegRole, OrderManager, OrderRequest, OrderSnapshot, OrderStatus, OrderType,
-                             TimeInForce, lighter_order_expiry)
+from trader_core.oms import (ARCUS_MIN_GTT_AHEAD_MS, GroupRecord, LIGHTER_MIN_ORDER_EXPIRY_PERIOD_MS,
+                             LIGHTER_SAFE_ORDER_EXPIRY_PERIOD_MS, LegRole, OrderManager, OrderRequest, OrderSnapshot,
+                             OrderStatus, OrderType, TimeInForce, lighter_order_expiry)
 from trader_core.registry import InstrumentRegistry
 from trader_core.risk import PortfolioState, RiskEngine, RoundTripResult, StablecoinPegState
 
@@ -93,6 +94,13 @@ class CoordinatorConfig:
     def __post_init__(self) -> None:
         if self.close_mode not in ("dual_taker", "maker_first"):
             raise ValueError("close_mode must be 'dual_taker' or 'maker_first'")
+        if not (LIGHTER_MIN_ORDER_EXPIRY_PERIOD_MS
+                <= self.lighter_expiry_ahead_ms
+                <= LIGHTER_SAFE_ORDER_EXPIRY_PERIOD_MS):
+            raise ValueError(
+                "lighter_expiry_ahead_ms must be in the coordinator safe window "
+                "[5 min, 28 days] (official max is 30 days; 28d is the WASM default)"
+            )
 
 
 @dataclass
@@ -206,6 +214,7 @@ class PairCoordinator:
 
     def _expiry(self, venue: VenueId, tif: TimeInForce, now: int) -> int:
         if venue is VenueId.LIGHTER:
+            # IOC stays NilOrderExpiry (0). Non-IOC is now+ahead, with ahead in [5 min, 28 d].
             return lighter_order_expiry(TimeInForce.IOC if tif is TimeInForce.IOC else TimeInForce.GTT, now,
                                         self.config.lighter_expiry_ahead_ms)
         if venue is VenueId.ARCUS:

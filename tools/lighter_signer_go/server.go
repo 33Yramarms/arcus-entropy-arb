@@ -34,11 +34,17 @@ func newService(cfg config, logger *log.Logger) (*signerService, error) {
 		// Do not wrap the key into the error string.
 		return nil, fmt.Errorf("failed to initialize official trade TxClient (check key material / indexes, value not logged)")
 	}
+	if trade.GetChainId() != LockedChainID {
+		return nil, fmt.Errorf("TxClient chain id is not the locked testnet id")
+	}
+	if cfg.SingleKeyMode {
+		return &signerService{cfg: cfg, trade: trade, dms: trade, logger: logger}, nil
+	}
 	dms, err := client.NewTxClient(nil, cfg.DMSKeyHex, cfg.AccountIndex, cfg.DMSIndex, cfg.ChainID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize official DMS TxClient (check key material / indexes, value not logged)")
 	}
-	if trade.GetChainId() != LockedChainID || dms.GetChainId() != LockedChainID {
+	if dms.GetChainId() != LockedChainID {
 		return nil, fmt.Errorf("TxClient chain id is not the locked testnet id")
 	}
 	return &signerService{cfg: cfg, trade: trade, dms: dms, logger: logger}, nil
@@ -52,6 +58,12 @@ func newService(cfg config, logger *log.Logger) (*signerService, error) {
 // that API key index). When api_key_index is omitted, the trade slot is the
 // default (private REST queries use the trade key).
 func (s *signerService) clientFor(kind string, apiIdx *uint8) (*client.TxClient, error) {
+	if s.cfg.SingleKeyMode {
+		if apiIdx != nil && *apiIdx != s.cfg.TradeIndex {
+			return nil, fmt.Errorf("api_key_index %d is not a loaded slot (single-key mode uses index %d)", *apiIdx, s.cfg.TradeIndex)
+		}
+		return s.trade, nil
+	}
 	switch kind {
 	case "create", "cancel":
 		if apiIdx != nil && *apiIdx != s.cfg.TradeIndex {
@@ -87,7 +99,7 @@ func (s *signerService) routes() http.Handler {
 }
 
 func (s *signerService) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "chainId": LockedChainID, "tradeKeyIndex": s.cfg.TradeIndex, "dmsKeyIndex": s.cfg.DMSIndex})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "chainId": LockedChainID, "singleKeyMode": s.cfg.SingleKeyMode, "tradeKeyIndex": s.cfg.TradeIndex, "dmsKeyIndex": s.cfg.DMSIndex})
 }
 
 func (s *signerService) handleCreate(w http.ResponseWriter, r *http.Request) {
@@ -357,7 +369,11 @@ func run(env map[string]string) error {
 	}
 	defer ln.Close()
 	srv := &http.Server{Handler: svc.routes(), ReadHeaderTimeout: 5 * time.Second}
-	logger.Printf("listening on %s (chain id %d); keys are not logged", cfg.Listen, cfg.ChainID)
+	if cfg.SingleKeyMode {
+		logger.Printf("listening on %s (chain id %d, singleKeyMode=true, keyIndex=%d); the single key must not be market-whitelisted or official 71003 will reject TxType 16 cancel-all; keys are not logged", cfg.Listen, cfg.ChainID, cfg.TradeIndex)
+	} else {
+		logger.Printf("listening on %s (chain id %d, singleKeyMode=false, tradeKeyIndex=%d, dmsKeyIndex=%d); keys are not logged", cfg.Listen, cfg.ChainID, cfg.TradeIndex, cfg.DMSIndex)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	errCh := make(chan error, 1)

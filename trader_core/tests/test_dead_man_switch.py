@@ -209,12 +209,13 @@ def test_deadline_always_strictly_increases() -> None:
 
 
 # ------------------------------------------------------------------ config validation
-def test_lighter_requires_distinct_dms_key_slot() -> None:
+def test_lighter_allows_shared_or_distinct_dms_key_slot() -> None:
     legal = dict(window_ms=360_000, refresh_ms=120_000, retry_ms=30_000)
-    with pytest.raises(DmsConfigError, match="71003"):
-        DmsVenueConfig(L, **legal)                         # missing dedicated dms_key_slot
-    with pytest.raises(DmsConfigError, match="71003"):
-        DmsVenueConfig(L, dms_key_slot=2, order_key_slot=2, **legal)
+    with pytest.raises(DmsConfigError, match="dms_key_slot"):
+        DmsVenueConfig(L, **legal)                         # missing dms_key_slot
+    shared = DmsVenueConfig(L, dms_key_slot=4, order_key_slot=4, **legal)
+    assert shared.dms_key_slot == shared.order_key_slot == 4
+    assert lighter_dms_config(dms_key_slot=4, order_key_slot=4).dms_key_slot == 4
     assert lighter_dms_config(dms_key_slot=4, order_key_slot=2).dms_key_slot == 4
     with pytest.raises(DmsConfigError):
         lighter_dms_config(dms_key_slot=-1, order_key_slot=2)

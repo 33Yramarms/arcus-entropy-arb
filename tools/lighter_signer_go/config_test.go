@@ -42,8 +42,8 @@ func TestLoadConfigRefusesMainnetChainAndReservedIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid cfg: %v", err)
 	}
-	if cfg.TradeIndex != 4 || cfg.DMSIndex != 5 {
-		t.Fatalf("slots: trade=%d dms=%d", cfg.TradeIndex, cfg.DMSIndex)
+	if cfg.TradeIndex != 4 || cfg.DMSIndex != 5 || cfg.SingleKeyMode {
+		t.Fatalf("slots: trade=%d dms=%d single=%v", cfg.TradeIndex, cfg.DMSIndex, cfg.SingleKeyMode)
 	}
 	for _, chain := range []string{"304", "466324", "1"} {
 		env := clone(base)
@@ -65,14 +65,14 @@ func TestLoadConfigRefusesMainnetChainAndReservedIndex(t *testing.T) {
 		}
 	}
 	same := clone(base)
-	same["LIGHTER_SIGNER_DMS_KEY_INDEX"] = "4"
+	same["LIGHTER_SIGNER_DMS_KEY_INDEX"] = "4" // different key material, same index
 	if _, err := loadConfig(same); err == nil {
-		t.Fatal("identical trade/DMS indexes should be refused")
+		t.Fatal("same index with different key material should be refused")
 	}
 	missing := clone(base)
-	delete(missing, "LIGHTER_SIGNER_DMS_SK")
+	delete(missing, "LIGHTER_SIGNER_DMS_SK") // index 5 remains, no material
 	if _, err := loadConfig(missing); err == nil {
-		t.Fatal("missing DMS key should be refused")
+		t.Fatal("DMS index without DMS key should be refused")
 	}
 	env := clone(base)
 	env["LIGHTER_SIGNER_LISTEN"] = "0.0.0.0:18080"
@@ -91,6 +91,59 @@ func TestAllowedAPIKeyIndex(t *testing.T) {
 		if allowedAPIKeyIndex(bad) {
 			t.Fatalf("%d should be reserved", bad)
 		}
+	}
+}
+
+func TestLoadConfigSingleKeyMode(t *testing.T) {
+	base := map[string]string{
+		"LIGHTER_SIGNER_API_SK":        "00",
+		"LIGHTER_SIGNER_ACCOUNT_INDEX": "1",
+		"LIGHTER_SIGNER_API_KEY_INDEX": "4",
+		"LIGHTER_SIGNER_LISTEN":        "127.0.0.1:18080",
+	}
+	cfg, err := loadConfig(base)
+	if err != nil {
+		t.Fatalf("omit DMS: %v", err)
+	}
+	if !cfg.SingleKeyMode || cfg.TradeIndex != 4 || cfg.DMSIndex != 4 {
+		t.Fatalf("omit DMS: single=%v trade=%d dms=%d", cfg.SingleKeyMode, cfg.TradeIndex, cfg.DMSIndex)
+	}
+
+	sameIdx := clone(base)
+	sameIdx["LIGHTER_SIGNER_DMS_KEY_INDEX"] = "4"
+	cfg, err = loadConfig(sameIdx)
+	if err != nil {
+		t.Fatalf("index==trade without SK: %v", err)
+	}
+	if !cfg.SingleKeyMode || cfg.DMSIndex != 4 {
+		t.Fatalf("index==trade without SK: %+v", cfg)
+	}
+
+	sameKey := clone(base)
+	sameKey["LIGHTER_SIGNER_DMS_SK"] = "00"
+	sameKey["LIGHTER_SIGNER_DMS_KEY_INDEX"] = "4"
+	cfg, err = loadConfig(sameKey)
+	if err != nil {
+		t.Fatalf("same SK+index: %v", err)
+	}
+	if !cfg.SingleKeyMode {
+		t.Fatal("same SK+index should be single-key")
+	}
+
+	// 0x prefix / case should still compare as the same material
+	prefixed := clone(base)
+	prefixed["LIGHTER_SIGNER_API_SK"] = "0xAb"
+	prefixed["LIGHTER_SIGNER_DMS_SK"] = "AB"
+	prefixed["LIGHTER_SIGNER_DMS_KEY_INDEX"] = "4"
+	cfg, err = loadConfig(prefixed)
+	if err != nil || !cfg.SingleKeyMode {
+		t.Fatalf("normalized same material: cfg=%+v err=%v", cfg, err)
+	}
+
+	skNoIdx := clone(base)
+	skNoIdx["LIGHTER_SIGNER_DMS_SK"] = "01"
+	if _, err := loadConfig(skNoIdx); err == nil {
+		t.Fatal("DMS SK without index should be refused")
 	}
 }
 

@@ -17,9 +17,11 @@ const (
 type config struct {
 	Listen       string // "127.0.0.1:port" or "unix:///abs/path.sock"
 	ChainID      uint32
-	APIKeyHex    string
 	AccountIndex int64
-	APIKeyIndex  uint8
+	TradeKeyHex  string
+	TradeIndex   uint8
+	DMSKeyHex    string
+	DMSIndex     uint8
 }
 
 func envMap(pairs []string) map[string]string {
@@ -60,9 +62,13 @@ func loadConfig(env map[string]string) (config, error) {
 	if err := validateListen(cfg.Listen); err != nil {
 		return cfg, err
 	}
-	cfg.APIKeyHex = firstEnv(env, "LIGHTER_SIGNER_API_SK", "LIGHTER_TESTNET_API_SK")
-	if cfg.APIKeyHex == "" {
-		return cfg, fmt.Errorf("missing API key material in LIGHTER_SIGNER_API_SK (or LIGHTER_TESTNET_API_SK)")
+	cfg.TradeKeyHex = firstEnv(env, "LIGHTER_SIGNER_API_SK", "LIGHTER_TESTNET_API_SK")
+	if cfg.TradeKeyHex == "" {
+		return cfg, fmt.Errorf("missing trade key material in LIGHTER_SIGNER_API_SK (or LIGHTER_TESTNET_API_SK)")
+	}
+	cfg.DMSKeyHex = firstEnv(env, "LIGHTER_SIGNER_DMS_SK", "LIGHTER_TESTNET_DMS_SK")
+	if cfg.DMSKeyHex == "" {
+		return cfg, fmt.Errorf("missing DMS key material in LIGHTER_SIGNER_DMS_SK (or LIGHTER_TESTNET_DMS_SK)")
 	}
 	acctRaw := firstEnv(env, "LIGHTER_SIGNER_ACCOUNT_INDEX", "LIGHTER_TESTNET_ACCOUNT_INDEX")
 	if acctRaw == "" {
@@ -73,20 +79,36 @@ func loadConfig(env map[string]string) (config, error) {
 		return cfg, fmt.Errorf("LIGHTER_SIGNER_ACCOUNT_INDEX must be an integer")
 	}
 	cfg.AccountIndex = acct
-	idxRaw := firstEnv(env, "LIGHTER_SIGNER_API_KEY_INDEX", "LIGHTER_TESTNET_API_KEY_INDEX")
+	tradeIdx, err := parseAPIKeyIndex(env, "LIGHTER_SIGNER_API_KEY_INDEX", "LIGHTER_TESTNET_API_KEY_INDEX")
+	if err != nil {
+		return cfg, err
+	}
+	dmsIdx, err := parseAPIKeyIndex(env, "LIGHTER_SIGNER_DMS_KEY_INDEX", "LIGHTER_TESTNET_DMS_KEY_INDEX")
+	if err != nil {
+		return cfg, err
+	}
+	if tradeIdx == dmsIdx {
+		return cfg, fmt.Errorf("trade and DMS key indexes must be distinct (both are %d)", tradeIdx)
+	}
+	cfg.TradeIndex = tradeIdx
+	cfg.DMSIndex = dmsIdx
+	return cfg, nil
+}
+
+func parseAPIKeyIndex(env map[string]string, key, alt string) (uint8, error) {
+	idxRaw := firstEnv(env, key, alt)
 	if idxRaw == "" {
-		return cfg, fmt.Errorf("missing LIGHTER_SIGNER_API_KEY_INDEX")
+		return 0, fmt.Errorf("missing %s", key)
 	}
 	idx, err := strconv.ParseUint(idxRaw, 10, 8)
 	if err != nil {
-		return cfg, fmt.Errorf("LIGHTER_SIGNER_API_KEY_INDEX must be an integer 0-255")
+		return 0, fmt.Errorf("%s must be an integer 0-255", key)
 	}
 	// Reserved-index policy is also enforced by the Python adapter; refuse the same set here.
 	if !allowedAPIKeyIndex(uint8(idx)) {
-		return cfg, fmt.Errorf("LIGHTER_SIGNER_API_KEY_INDEX %d is reserved (allowed 4-156 or 158-254)", idx)
+		return 0, fmt.Errorf("%s %d is reserved (allowed 4-156 or 158-254)", key, idx)
 	}
-	cfg.APIKeyIndex = uint8(idx)
-	return cfg, nil
+	return uint8(idx), nil
 }
 
 func allowedAPIKeyIndex(idx uint8) bool {

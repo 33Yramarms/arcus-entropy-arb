@@ -22,21 +22,58 @@ const maxBody = 1 << 16
 
 type signerService struct {
 	cfg    config
-	tx     *client.TxClient
+	trade  *client.TxClient
+	dms    *client.TxClient
 	logger *log.Logger
 }
 
 func newService(cfg config, logger *log.Logger) (*signerService, error) {
 	// apiClient is deliberately nil: this process must not fetch nonces from Lighter.
-	tx, err := client.NewTxClient(nil, cfg.APIKeyHex, cfg.AccountIndex, cfg.APIKeyIndex, cfg.ChainID)
+	trade, err := client.NewTxClient(nil, cfg.TradeKeyHex, cfg.AccountIndex, cfg.TradeIndex, cfg.ChainID)
 	if err != nil {
 		// Do not wrap the key into the error string.
-		return nil, fmt.Errorf("failed to initialize official TxClient (check key material / indexes, value not logged)")
+		return nil, fmt.Errorf("failed to initialize official trade TxClient (check key material / indexes, value not logged)")
 	}
-	if tx.GetChainId() != LockedChainID {
+	dms, err := client.NewTxClient(nil, cfg.DMSKeyHex, cfg.AccountIndex, cfg.DMSIndex, cfg.ChainID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize official DMS TxClient (check key material / indexes, value not logged)")
+	}
+	if trade.GetChainId() != LockedChainID || dms.GetChainId() != LockedChainID {
 		return nil, fmt.Errorf("TxClient chain id is not the locked testnet id")
 	}
-	return &signerService{cfg: cfg, tx: tx, logger: logger}, nil
+	return &signerService{cfg: cfg, trade: trade, dms: dms, logger: logger}, nil
+}
+
+// clientFor routes a request to the trade or DMS slot.
+//
+// Create / cancel order (TxType 14/15) may only use the trade slot.
+// Cancel-all (TxType 16) may only use the DMS slot.
+// CreateAuthToken may use either loaded slot (the official token is bound to
+// that API key index). When api_key_index is omitted, the trade slot is the
+// default (private REST queries use the trade key).
+func (s *signerService) clientFor(kind string, apiIdx *uint8) (*client.TxClient, error) {
+	switch kind {
+	case "create", "cancel":
+		if apiIdx != nil && *apiIdx != s.cfg.TradeIndex {
+			return nil, fmt.Errorf("create/cancel order must use the trade key slot (index %d); got %d (DMS slot is %d; mixing them can trigger official error 71003)", s.cfg.TradeIndex, *apiIdx, s.cfg.DMSIndex)
+		}
+		return s.trade, nil
+	case "cancel-all":
+		if apiIdx != nil && *apiIdx != s.cfg.DMSIndex {
+			return nil, fmt.Errorf("TxType 16 cancel-all must use the DMS key slot (index %d); got %d (trade slot is %d; a market-whitelisted trade key cannot cancel account-wide — official error 71003)", s.cfg.DMSIndex, *apiIdx, s.cfg.TradeIndex)
+		}
+		return s.dms, nil
+	case "auth":
+		if apiIdx == nil || *apiIdx == s.cfg.TradeIndex {
+			return s.trade, nil
+		}
+		if *apiIdx == s.cfg.DMSIndex {
+			return s.dms, nil
+		}
+		return nil, fmt.Errorf("api_key_index %d is not a loaded slot (trade %d, DMS %d)", *apiIdx, s.cfg.TradeIndex, s.cfg.DMSIndex)
+	default:
+		return nil, fmt.Errorf("unknown sign kind %q", kind)
+	}
 }
 
 func (s *signerService) routes() http.Handler {
@@ -50,35 +87,40 @@ func (s *signerService) routes() http.Handler {
 }
 
 func (s *signerService) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "chainId": LockedChainID})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "chainId": LockedChainID, "tradeKeyIndex": s.cfg.TradeIndex, "dmsKeyIndex": s.cfg.DMSIndex})
 }
 
 func (s *signerService) handleCreate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		MarketIndex      int64  `json:"market_index"`
-		ClientOrderIndex int64  `json:"client_order_index"`
-		BaseAmount       int64  `json:"base_amount"`
-		Price            uint32 `json:"price"`
-		IsAsk            uint8  `json:"is_ask"`
-		OrderType        uint8  `json:"order_type"`
-		TimeInForce      uint8  `json:"time_in_force"`
-		ReduceOnly       uint8  `json:"reduce_only"`
-		TriggerPrice     uint32 `json:"trigger_price"`
-		OrderExpiry      int64  `json:"order_expiry"`
-		Nonce            *int64 `json:"nonce"`
-		APIKeyIndex      *uint8 `json:"api_key_index"`
-		AccountIndex     *int64 `json:"account_index"`
+		MarketIndex      int64   `json:"market_index"`
+		ClientOrderIndex int64   `json:"client_order_index"`
+		BaseAmount       int64   `json:"base_amount"`
+		Price            uint32  `json:"price"`
+		IsAsk            uint8   `json:"is_ask"`
+		OrderType        uint8   `json:"order_type"`
+		TimeInForce      uint8   `json:"time_in_force"`
+		ReduceOnly       uint8   `json:"reduce_only"`
+		TriggerPrice     uint32  `json:"trigger_price"`
+		OrderExpiry      int64   `json:"order_expiry"`
+		Nonce            *int64  `json:"nonce"`
+		APIKeyIndex      *uint8  `json:"api_key_index"`
+		AccountIndex     *int64  `json:"account_index"`
 		ChainID          *uint32 `json:"chain_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.authorize(req.ChainID, req.APIKeyIndex, req.AccountIndex, req.Nonce); err != nil {
+	if err := s.authorize(req.ChainID, req.AccountIndex, req.Nonce); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	tx, err := s.tx.GetCreateOrderTransaction(&types.CreateOrderTxReq{
+	txc, err := s.clientFor("create", req.APIKeyIndex)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	tx, err := txc.GetCreateOrderTransaction(&types.CreateOrderTxReq{
 		MarketIndex:      req.MarketIndex,
 		ClientOrderIndex: req.ClientOrderIndex,
 		BaseAmount:       req.BaseAmount,
@@ -105,22 +147,27 @@ func (s *signerService) handleCreate(w http.ResponseWriter, r *http.Request) {
 
 func (s *signerService) handleCancel(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		MarketIndex  int64  `json:"market_index"`
-		OrderIndex   int64  `json:"order_index"`
-		Nonce        *int64 `json:"nonce"`
-		APIKeyIndex  *uint8 `json:"api_key_index"`
-		AccountIndex *int64 `json:"account_index"`
+		MarketIndex  int64   `json:"market_index"`
+		OrderIndex   int64   `json:"order_index"`
+		Nonce        *int64  `json:"nonce"`
+		APIKeyIndex  *uint8  `json:"api_key_index"`
+		AccountIndex *int64  `json:"account_index"`
 		ChainID      *uint32 `json:"chain_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.authorize(req.ChainID, req.APIKeyIndex, req.AccountIndex, req.Nonce); err != nil {
+	if err := s.authorize(req.ChainID, req.AccountIndex, req.Nonce); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	tx, err := s.tx.GetCancelOrderTransaction(&types.CancelOrderTxReq{
+	txc, err := s.clientFor("cancel", req.APIKeyIndex)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	tx, err := txc.GetCancelOrderTransaction(&types.CancelOrderTxReq{
 		MarketIndex: req.MarketIndex,
 		Index:       req.OrderIndex,
 	}, &types.TransactOpts{Nonce: req.Nonce})
@@ -139,19 +186,24 @@ func (s *signerService) handleCancel(w http.ResponseWriter, r *http.Request) {
 
 func (s *signerService) handleCancelAll(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		TimeInForce          uint8  `json:"time_in_force"`
-		Time                 int64  `json:"time"`
-		CancelAllMarketIndex int64  `json:"cancel_all_market_index"`
-		Nonce                *int64 `json:"nonce"`
-		APIKeyIndex          *uint8 `json:"api_key_index"`
-		AccountIndex         *int64 `json:"account_index"`
+		TimeInForce          uint8   `json:"time_in_force"`
+		Time                 int64   `json:"time"`
+		CancelAllMarketIndex int64   `json:"cancel_all_market_index"`
+		Nonce                *int64  `json:"nonce"`
+		APIKeyIndex          *uint8  `json:"api_key_index"`
+		AccountIndex         *int64  `json:"account_index"`
 		ChainID              *uint32 `json:"chain_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.authorize(req.ChainID, req.APIKeyIndex, req.AccountIndex, req.Nonce); err != nil {
+	if err := s.authorize(req.ChainID, req.AccountIndex, req.Nonce); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	txc, err := s.clientFor("cancel-all", req.APIKeyIndex)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -161,7 +213,7 @@ func (s *signerService) handleCancelAll(w http.ResponseWriter, r *http.Request) 
 			CancelAllMarketIndex: &req.CancelAllMarketIndex,
 		},
 	}
-	tx, err := s.tx.GetCancelAllOrdersTransaction(&types.CancelAllOrdersTxReq{
+	tx, err := txc.GetCancelAllOrdersTransaction(&types.CancelAllOrdersTxReq{
 		TimeInForce: req.TimeInForce,
 		Time:        req.Time,
 	}, ops)
@@ -189,7 +241,12 @@ func (s *signerService) handleAuth(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.authorize(req.ChainID, req.APIKeyIndex, req.AccountIndex, nil); err != nil {
+	if err := s.authorize(req.ChainID, req.AccountIndex, nil); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	txc, err := s.clientFor("auth", req.APIKeyIndex)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -206,7 +263,7 @@ func (s *signerService) handleAuth(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "deadline_unix is in the past")
 		return
 	}
-	tok, err := s.tx.GetAuthToken(time.Unix(req.DeadlineUnix, 0))
+	tok, err := txc.GetAuthToken(time.Unix(req.DeadlineUnix, 0))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "CreateAuthToken failed: "+err.Error())
 		s.logger.Printf("CreateAuthToken failed: %s", err)
@@ -215,14 +272,11 @@ func (s *signerService) handleAuth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"authToken": tok})
 }
 
-func (s *signerService) authorize(chain *uint32, apiIdx *uint8, acct *int64, nonce *int64) error {
+func (s *signerService) authorize(chain *uint32, acct *int64, nonce *int64) error {
 	if chain != nil {
 		if err := validateChainID(*chain); err != nil {
 			return err
 		}
-	}
-	if apiIdx != nil && *apiIdx != s.cfg.APIKeyIndex {
-		return fmt.Errorf("api_key_index does not match the signer process")
 	}
 	if acct != nil && *acct != s.cfg.AccountIndex {
 		return fmt.Errorf("account_index does not match the signer process")

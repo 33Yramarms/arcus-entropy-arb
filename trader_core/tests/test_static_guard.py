@@ -31,7 +31,9 @@ def test_src_is_scanned() -> None:
             # Sprint 5B
             "decision_loop.py", "exec_arcus.py", "exec_hyperliquid.py", "exec_lighter.py",
             # Sprint 5C
-            "lighter_rest.py"} <= names
+            "lighter_rest.py",
+            # Sprint 5C2
+            "order_align.py"} <= names
 
 
 def test_no_float_anywhere_in_src() -> None:
@@ -155,7 +157,7 @@ PURE_MODULES = {"models.py", "evaluator.py", "risk.py", "registry.py", "registry
                 # Sprint 5B: shared decision cadence (still Sans-I/O)
                 "decision_loop.py",
                 # Sprint 5C: official Lighter REST parsers (no network)
-                "lighter_rest.py"}
+                "lighter_rest.py", "order_align.py"}
 ASYNCIO_NET_ATTRS = {"open_connection", "start_server", "create_connection", "create_datagram_endpoint",
                      "sock_connect", "getaddrinfo", "open_unix_connection", "start_unix_server", "create_server"}
 

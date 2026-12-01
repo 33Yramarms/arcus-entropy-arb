@@ -1,0 +1,47 @@
+{
+  "_source": "https://api.testnet.arcus.xyz/v1/markets",
+  "_fetched_at_utc": "2026-12-01T21:50:26Z",
+  "_note": "Sanitized public fixture: BTC-USD spec fields only. Tape/price fields omitted on purpose.",
+  "markets": [
+    {
+      "marketDisplayName": "BTC-USD",
+      "fullAssetName": "Bitcoin",
+      "marketId": 1,
+      "status": "ONLINE",
+      "baseAsset": "BTC",
+      "quoteAsset": "USD",
+      "tickSize": "0.1",
+      "stepSize": "0.00000001",
+      "tickTiers": [
+        {
+          "upToPrice": "500000",
+          "tick": "0.1"
+        },
+        {
+          "upToPrice": "1000000",
+          "tick": "0.2"
+        },
+        {
+          "upToPrice": "2000000",
+          "tick": "0.5"
+        },
+        {
+          "upToPrice": "5000000",
+          "tick": "1"
+        },
+        {
+          "upToPrice": "10000000",
+          "tick": "2"
+        },
+        {
+          "tick": "5"
+        }
+      ],
+      "minOrderNotional": "5",
+      "minOrderSize": "0.0001",
+      "maxOrderSize": "10000",
+      "type": "PERPETUAL",
+      "category": "CRYPTO"
+    }
+  ]
+}

@@ -159,7 +159,10 @@ class RateLimitError(ExecutionError):
 #  again later", 23000 "Too Many Requests!", 23001 "Too Many Subscriptions!", 23003 "Too Many Connections!".
 #  Arcus api-reference_rate-limits.md: HTTP 429 (+ Retry-After); the dead man's switch daily trigger cap also answers
 #  429 ("schedule cancel trigger limit reached (10 per UTC day)") — a rate limit that lasts until the next UTC day.
-#  Hyperliquid hl_rate_limits.md: HTTP 429 per-IP weight. Other codes: TODO: VERIFY_FROM_DOCS per venue in 5B.
+#  Hyperliquid (Sprint 5B, official rate-limits page): HTTP 429; no numeric business code published.
+#  Arcus (Sprint 5B): HTTP 429 + Retry-After / retryAfterMs; schedule-cancel daily cap also 429. No numeric
+#  business code. RATE_LIMIT_CODES[ARCUS/HL] stay empty; classify_failure maps HTTP 429. HL WS rate-limit
+#  frame schema: TODO: VERIFY_FROM_DOCS.
 RATE_LIMIT_CODES: dict[VenueId, frozenset[int]] = {
     VenueId.LIGHTER: frozenset({21506, 23000, 23001, 23003}),
     VenueId.ARCUS: frozenset(),

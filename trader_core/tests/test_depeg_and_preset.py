@@ -116,8 +116,9 @@ def _penalties(world: World, tier: str) -> dict:
 
 def test_preset_drives_the_evaluator_latency_penalty(world: World) -> None:
     std, prem = _penalties(world, "standard"), _penalties(world, "premium")
-    assert std == {PAIR_ARCUS_LIGHTER: D("9.40"), PAIR_HL_LIGHTER: D("17.46"), PAIR_ARCUS_HL: D("8.74")}
-    assert prem == {PAIR_ARCUS_LIGHTER: D("6.20"), PAIR_HL_LIGHTER: D("14.26"), PAIR_ARCUS_HL: D("8.74")}
+    # Sprint 5B: green-poke-1 latency_bps_per_ms calibrated 0.01 -> 0.0025 (values are 1/4 of the 0.01 figures).
+    assert std == {PAIR_ARCUS_LIGHTER: D("2.35"), PAIR_HL_LIGHTER: D("4.365"), PAIR_ARCUS_HL: D("2.185")}
+    assert prem == {PAIR_ARCUS_LIGHTER: D("1.55"), PAIR_HL_LIGHTER: D("3.565"), PAIR_ARCUS_HL: D("2.185")}
     assert world.registry.lighter_tier == "standard"                 # apply_tier never mutates the live registry
     base = evaluate_all(world.agg.state(), world.registry, [D(500)],
                         {(s, q): BasisStats(D(0), D(0), 50) for s in ("BTC", "NVDA") for q in ALL_PAIRS},

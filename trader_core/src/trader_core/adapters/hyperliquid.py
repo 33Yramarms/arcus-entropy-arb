@@ -37,7 +37,10 @@ Protocol (hyperliquid-docs websocket/subscriptions.md item 23, verified per coin
   time <= T, provided a later diff or ``HL_RECONCILE_PENDING_MAX_MS`` of silence proves nothing else happened at or
   before ``T``). Any price or size difference within the top 10 levels per side -> ``invalidate`` + the documented
   ``unsubscribe`` / ``subscribe`` resync of that coin only. A REST snapshot older than the ring is skipped (counted).
-  Assumption: REST ``time`` and WsL2Diff ``t`` share one exchange clock (ms) — [待实测确认] TODO: VERIFY_FROM_DOCS.
+  Conclusion (Sprint 5B): treat REST ``time`` and WsL2Diff ``t`` as the same Unix-ms exchange clock.
+  Empirically confirmed on green-poke-1 (87/87 REST reconciles). Official prose does not explicitly assert
+  identity — see docs_snapshot/sprint5b_protocol_todos_20261202.md. TODO: VERIFY_FROM_DOCS remains as a
+  prose-gap marker, not a silent deletion.
 """
 from __future__ import annotations
 

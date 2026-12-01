@@ -9,7 +9,9 @@ TODO: VERIFY_FROM_DOCS). The manager talks to venues ONLY through
 adapter's job). It contains no network code and no key material.
 
 Behaviour (injectable :class:`~trader_core.clock.Clock`, integer ms):
-* every ``refresh_ms`` (default 20 s) each ACTIVE venue is re-armed with ``deadline = now + window_ms`` (default 60 s);
+* every ``refresh_ms`` (default 20 s; Lighter must use a longer cadence — scheduled cancel-all lead is 5 min .. 15 days)
+  each ACTIVE venue is re-armed with ``deadline = now + window_ms`` (default 60 s for Arcus/HL; Lighter default
+  helper :func:`lighter_dms_config` uses 360 s / 120 s refresh);
   a refresh always sends a NEW, strictly later deadline (Arcus: reusing a past deadline does not extend the arm);
 * a failed renewal (any exception from the adapter, incl. :class:`~trader_core.exec_base.ExecutionError`) is retried
   after ``retry_ms`` (default 5 s); after ``max_failures`` (default 2) CONSECUTIVE failures on a venue the manager calls
@@ -25,8 +27,8 @@ Lighter key slots: Lighter API keys can carry a MARKET WHITELIST; a whitelisted 
 (error 71003 "api key with a market whitelist can only trade in its markets"). An account-wide cancel-all from such a
 key is therefore expected to be refused, so the Lighter switch MUST use its own dedicated key slot
 (``dms_key_slot``) that is never the order key slot (``order_key_slot``). :class:`DmsVenueConfig` refuses a missing or
-reused slot at construction. Whether a non-whitelisted key is required (vs. merely a distinct one):
-TODO: VERIFY_FROM_DOCS (Sprint 5B, testnet).
+reused slot at construction. Official api-keys.md (Sprint 5B): a market-whitelisted key cannot set or abort a dead man's switch
+(error 71003); a separate non-whitelisted key IS required.
 """
 from __future__ import annotations
 
@@ -47,7 +49,10 @@ DMS_MAX_FAILURES = 2
 VENUE_LEAD_BOUNDS_MS: Mapping[VenueId, tuple[int, int | None]] = {
     VenueId.ARCUS: (5_000, 300_000),          # "Minimum lead is 5 seconds; maximum lead is 5 minutes"
     VenueId.HYPERLIQUID: (5_000, None),       # "at least 5 seconds after the current time"
-    VenueId.LIGHTER: (5_000, None),           # TODO: VERIFY_FROM_DOCS (scheduled cancel-all time bounds)
+    # Official lighter-go constants.go (in sync with the sequencer): 5 minutes .. 15 days.
+    # Gitbook prose does not document the names Min/MaxOrderCancelAllPeriod — see
+    # docs_snapshot/sprint5b_protocol_todos_20261202.md.
+    VenueId.LIGHTER: (300_000, 1_296_000_000),
 }
 
 
@@ -85,6 +90,16 @@ class DmsVenueConfig:
         for slot in (self.dms_key_slot, self.order_key_slot):
             if slot is not None and (not isinstance(slot, int) or isinstance(slot, bool) or slot < 0):
                 raise DmsConfigError("key slots are non-negative ints")
+
+
+
+def lighter_dms_config(*, dms_key_slot: int, order_key_slot: int,
+                       window_ms: int = 360_000, refresh_ms: int = 120_000,
+                       retry_ms: int = 30_000) -> DmsVenueConfig:
+    """Lighter-legal dead man's switch timing (window >= 5 min). ``dms_key_slot`` must be a
+    non-whitelisted key, distinct from ``order_key_slot`` (official 71003 rule)."""
+    return DmsVenueConfig(VenueId.LIGHTER, refresh_ms=refresh_ms, window_ms=window_ms, retry_ms=retry_ms,
+                          dms_key_slot=dms_key_slot, order_key_slot=order_key_slot)
 
 
 class DmsEventKind(StrEnum):
@@ -204,4 +219,4 @@ class DeadManSwitchManager:
 
 
 __all__ = ["DMS_MAX_FAILURES", "DMS_REFRESH_MS", "DMS_RETRY_MS", "DMS_WINDOW_MS", "VENUE_LEAD_BOUNDS_MS",
-           "DeadManSwitchManager", "DmsConfigError", "DmsEvent", "DmsEventKind", "DmsVenueConfig"]
+           "DeadManSwitchManager", "DmsConfigError", "DmsEvent", "DmsEventKind", "DmsVenueConfig", "lighter_dms_config"]

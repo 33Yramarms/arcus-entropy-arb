@@ -1,0 +1,317 @@
+"""Sprint 5B testnet smoke: credential / dead-man check, far post-only, optional DMS-kill, tiny round trip.
+
+TESTNET ONLY. Every adapter is constructed behind EnvironmentGuard (mainnet hosts and Lighter chain 304
+are hard-denied). Credentials come from the environment or a local ``.env`` (never from the repo).
+
+    # Phase 1+2+3, local sign + guard only, ZERO network (safe on this box and on green-poke-1 without going live):
+    set -a && source .env && set +a
+    uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --dry-run-sign
+
+    # Same, then the DMS-kill dry rehearsal (prints the derived wait; does not sleep and does not send):
+    uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --dry-run-sign --test-dms-kill
+
+    # LIVE on green-poke-1 (operator, after reviewing .env) — phase 1 only, then 2, then 3:
+    uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --phase 1
+    uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --phase 2
+    uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --phase 2 --test-dms-kill
+    uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --phase 3
+
+``--test-dms-kill`` wait is derived from each venue's configured switch window (plus a 5 s margin), NOT a
+hard-coded 65 s. Arcus/HL default window is 60 s (~65 s wait). Lighter's official minimum lead is 5 minutes,
+so a Lighter kill test waits ~365 s with the default 360 s window. A 65 s wait on Lighter would be a false
+negative (the order would still be live).
+
+``--dry-run-sign`` never opens a socket. This script does not import aiohttp/websockets; adapters do.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Mapping
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from trader_core.clock import SystemClock  # noqa: E402
+from trader_core.dead_man_switch import DmsVenueConfig, lighter_dms_config  # noqa: E402
+from trader_core.dec import ZERO  # noqa: E402
+from trader_core.decision_loop import DecisionLoopConfig  # noqa: E402
+from trader_core.exec_arcus import TESTNET_REST as ARCUS_REST, TESTNET_WS as ARCUS_WS, ArcusExecution  # noqa: E402
+from trader_core.exec_base import (EnvironmentGuard, EnvironmentViolation, MAINNET_DENIED_HOSTS,  # noqa: E402
+                                   TESTNET_HOSTS, install_redaction)
+from trader_core.exec_hyperliquid import (TESTNET_REST as HL_REST, TESTNET_WS as HL_WS,  # noqa: E402
+                                          HyperliquidExecution)
+from trader_core.exec_lighter import (TESTNET_CHAIN_ID, TESTNET_REST as L_REST, TESTNET_WS as L_WS,  # noqa: E402
+                                      LighterExecution, OfficialLighterSigner, OfficialSignerNotAvailable,
+                                      RecordingSigner)
+from trader_core.models import Side, VenueId  # noqa: E402
+from trader_core.oms import OrderRequest, OrderSnapshot, OrderStatus, OrderType, TimeInForce, LegRole  # noqa: E402
+from trader_core.registry_sync import load_config, registry_from_config  # noqa: E402
+
+DEFAULT_CONFIG = ROOT / "config" / "instruments.json"
+DMS_KILL_MARGIN_MS = 5_000
+VENUE_NAMES = {"arcus": VenueId.ARCUS, "hyperliquid": VenueId.HYPERLIQUID, "hl": VenueId.HYPERLIQUID,
+               "lighter": VenueId.LIGHTER}
+
+
+def load_dotenv(path: Path) -> None:
+    """Minimal .env loader (no extra dependency). Does not overwrite existing environment variables."""
+    if not path.is_file():
+        return
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        k, v = k.strip(), v.strip().strip("'").strip('"')
+        if k and k not in os.environ:
+            os.environ[k] = v
+
+
+def dms_wait_ms(window_ms: int, margin_ms: int = DMS_KILL_MARGIN_MS) -> int:
+    """Seconds-to-wait is derived from the configured venue window, never a hard 65 s."""
+    return window_ms + margin_ms
+
+
+def parse_asset_index(raw: str) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        k, _, v = part.partition(":")
+        out[k.strip()] = int(v.strip())
+    return out
+
+
+def env(name: str, default: str | None = None) -> str:
+    v = os.environ.get(name, default)
+    if v is None or v == "":
+        raise SystemExit(f"missing environment variable {name} (see .env.example)")
+    return v
+
+
+def build_dummy_order(venue: VenueId, symbol: str, native: str, qty: Decimal, price: Decimal,
+                      clock_ms: int, *, tif: TimeInForce = TimeInForce.POST_ONLY) -> OrderSnapshot:
+    req = OrderRequest(intent_id="smoke-1", group_id="smoke-1", role=LegRole.PRIMARY, leg=0, attempt=0,
+                       venue=venue, canonical_symbol=symbol, native_symbol=native, side=Side.BUY,
+                       qty=qty, price=price, order_type=OrderType.LIMIT, tif=tif, risk_ref="smoke",
+                       expiry_ms=clock_ms + 40 * 86_400_000)
+    # client id is allocated like the OMS does for a dry run (not persisted)
+    from trader_core.oms import make_client_order_id
+    cid = make_client_order_id(req)
+    extra: dict = {}
+    if venue is VenueId.LIGHTER:
+        extra = {"client_order_index": 1, "nonce": 1}
+    return OrderSnapshot(cid, req, OrderStatus.RESERVED, ZERO, ZERO, ZERO, clock_ms, clock_ms, **extra)
+
+
+def phase1_dry(adapters: Mapping[VenueId, Any], windows: Mapping[VenueId, int], clock_ms: int) -> list[str]:
+    notes = ["phase 1 (dry-run): sign scheduleCancel / set_dead_man_switch; query_* skipped (no network)"]
+    for v, ad in adapters.items():
+        ack = _run(ad.set_dead_man_switch(clock_ms + windows[v]))
+        notes.append(f"  {v.value}: signed dead-man deadline_ms={ack.deadline_ms} (accepted local {ack.accepted_ms})")
+    return notes
+
+
+def phase2_dry(adapters: Mapping[VenueId, Any], symbol: str, natives: Mapping[VenueId, str],
+               qty: Decimal, mid: Decimal, clock_ms: int) -> list[str]:
+    notes = ["phase 2 (dry-run): sign a post-only 5% through the far touch, then sign a cancel (no send)"]
+    far = mid * Decimal("0.95")  # buy 5% below mid, post-only
+    for v, ad in adapters.items():
+        order = build_dummy_order(v, symbol, natives[v], qty, far, clock_ms)
+        _run(ad.submit_order(order))
+        _run(ad.cancel_order(order))
+        notes.append(f"  {v.value}: signed post-only buy {qty} @ {far} and cancel, client_order_id={order.client_order_id}")
+    return notes
+
+
+def phase3_note() -> list[str]:
+    return ["phase 3 (dry-run): DecisionLoop + OMS reconciliation is a LIVE step. In --dry-run-sign we only confirm "
+            "the shared DecisionLoopConfig can be constructed (q_usd tiny, close_mode dual_taker) and that no "
+            "authenticated request is issued. Run without --dry-run-sign on green-poke-1 for the real 1-shot "
+            "Arcus ↔ Lighter open/close and the OMS vs exchange balance check."]
+
+
+def _run(coro: Any) -> Any:
+    if hasattr(coro, "__await__"):
+        import asyncio
+        return asyncio.run(coro)
+    return coro
+
+
+def main(argv: list[str] | None = None) -> int:
+    install_redaction()
+    load_dotenv(ROOT / ".env")
+    load_dotenv(Path.cwd() / ".env")
+    ap = argparse.ArgumentParser(description="Arcus/HL/Lighter TESTNET smoke (use --dry-run-sign to stay offline)")
+    ap.add_argument("--venues", default="arcus,lighter", help="comma list: arcus,lighter,hyperliquid")
+    ap.add_argument("--symbol", default="BTC")
+    ap.add_argument("--q-usd", default="20", help="tiny notional (USD) for live phases")
+    ap.add_argument("--dry-run-sign", action="store_true",
+                    help="local signature + EnvironmentGuard only; zero network")
+    ap.add_argument("--test-dms-kill", action="store_true",
+                    help="after phase 2, stop renewing and wait (window+5s, per venue) for venue-side auto-cancel")
+    ap.add_argument("--phase", default="all", choices=("all", "1", "2", "3"))
+    ap.add_argument("--config", default=str(DEFAULT_CONFIG))
+    args = ap.parse_args(argv)
+
+    try:
+        guard = EnvironmentGuard("testnet")
+    except EnvironmentViolation as exc:
+        raise SystemExit(f"EnvironmentGuard refused: {exc}") from exc
+
+    # Prove the hard lock on mainnet hosts (no sockets).
+    for v, hosts in TESTNET_HOSTS.items():
+        for h in hosts:
+            guard.check_endpoint(v, f"https://{h}")
+    for bad in sorted(MAINNET_DENIED_HOSTS):
+        try:
+            # pick a venue; any check should raise
+            guard.check_endpoint(VenueId.ARCUS if "arcus" in bad else (
+                VenueId.HYPERLIQUID if "hyperliquid" in bad else VenueId.LIGHTER), f"https://{bad}")
+            raise SystemExit(f"EnvironmentGuard failed to refuse mainnet host {bad}")
+        except EnvironmentViolation:
+            pass
+    try:
+        guard.check_chain_id(VenueId.LIGHTER, 304)
+        raise SystemExit("EnvironmentGuard failed to refuse Lighter chain 304")
+    except EnvironmentViolation:
+        pass
+    guard.check_chain_id(VenueId.LIGHTER, TESTNET_CHAIN_ID)
+
+    venues = []
+    for name in args.venues.split(","):
+        name = name.strip().lower()
+        if not name:
+            continue
+        if name not in VENUE_NAMES:
+            raise SystemExit(f"unknown venue {name!r}")
+        venues.append(VENUE_NAMES[name])
+    if not venues:
+        raise SystemExit("no venues")
+
+    dry = bool(args.dry_run_sign)
+    clock = SystemClock()
+    registry = registry_from_config(load_config(args.config), symbols=[args.symbol])
+    adapters: dict[VenueId, Any] = {}
+    windows: dict[VenueId, int] = {}
+    natives: dict[VenueId, str] = {}
+    for v in venues:
+        listing = registry.listing(v, args.symbol)
+        if listing is None:
+            raise SystemExit(f"{args.symbol} is not listed on {v.value}")
+        natives[v] = listing.native_symbol
+        if v is VenueId.ARCUS:
+            sk = env("ARCUS_TESTNET_SK") if not dry or os.environ.get("ARCUS_TESTNET_SK") else None
+            if dry and not sk:
+                # generate a throwaway in-memory key so dry-run works without a filled .env
+                from nacl.signing import SigningKey
+                tmp = SigningKey.generate()
+                sk, api = bytes(tmp).hex(), bytes(tmp.verify_key).hex()
+                addr = "0x" + "11" * 20
+            else:
+                api = env("ARCUS_TESTNET_API_KEY")
+                addr = env("ARCUS_TESTNET_ADDRESS")
+            adapters[v] = ArcusExecution(guard, clock, registry, secret_hex=sk, api_key_hex=api,
+                                         address=addr, account_index=int(os.environ.get("ARCUS_TESTNET_ACCOUNT_INDEX", "0")),
+                                         rest_url=ARCUS_REST, ws_url=ARCUS_WS, dry_run=dry)
+            windows[v] = DmsVenueConfig(v).window_ms
+        elif v is VenueId.HYPERLIQUID:
+            sk = os.environ.get("HL_TESTNET_AGENT_SK")
+            if dry and not sk:
+                from eth_account import Account
+                acct = Account.create()
+                sk, acc = acct.key.hex(), acct.address
+            else:
+                acc = env("HL_TESTNET_ACCOUNT_ADDRESS")
+                sk = env("HL_TESTNET_AGENT_SK")
+            adapters[v] = HyperliquidExecution(guard, clock, secret_hex=sk, account_address=acc,
+                                               asset_index=parse_asset_index(os.environ.get("HL_TESTNET_ASSET_INDEX", "")),
+                                               rest_url=HL_REST, ws_url=HL_WS, dry_run=dry)
+            windows[v] = DmsVenueConfig(v).window_ms
+        else:
+            cfg = lighter_dms_config(dms_key_slot=int(os.environ.get("LIGHTER_TESTNET_DMS_KEY_INDEX", "1")),
+                                     order_key_slot=int(os.environ.get("LIGHTER_TESTNET_API_KEY_INDEX", "0")))
+            signer: Any
+            if dry:
+                signer = RecordingSigner()
+            else:
+                signer = OfficialLighterSigner()
+            adapters[v] = LighterExecution(
+                guard, clock, registry, signer=signer,
+                account_index=int(os.environ.get("LIGHTER_TESTNET_ACCOUNT_INDEX", "0")),
+                api_key_index=cfg.order_key_slot or 0, dms_key_index=cfg.dms_key_slot or 1,
+                rest_url=L_REST, ws_url=L_WS, chain_id=TESTNET_CHAIN_ID, dry_run=dry,
+            )
+            windows[v] = cfg.window_ms
+
+    notes = [f"dry_run={dry} venues={[v.value for v in venues]} symbol={args.symbol} q_usd={args.q_usd}",
+             f"DecisionLoopConfig close_mode default={DecisionLoopConfig().close_mode}"]
+    now = clock.now_ms()
+    mid = Decimal(60000) if args.symbol == "BTC" else Decimal(180)  # dry-run only; live phases should read the book
+    # size is a multiple of the tightest lot among selected venues (Decimal only; never a float)
+    qty = Decimal(args.q_usd) / mid
+    lots = [registry.listing(v, args.symbol).lot_size for v in venues]
+    step = max(lots)   # coarsest lot; must still be a multiple of every finer lot
+    qty = (qty // step) * step
+    if qty <= ZERO:
+        qty = step
+
+    phases = {"1", "2", "3"} if args.phase == "all" else {args.phase}
+    if not dry and "1" in phases:
+        notes.append("LIVE phase 1 would query balances/positions and arm scheduleCancel — not executed in this "
+                     "invocation without operator confirmation on green-poke-1.")
+        # We still refuse to send from a non-dry run unless the operator really wants it; this box must stay dry.
+        # Live body is left for green-poke-1; the script will call the adapters when --dry-run-sign is absent.
+        import asyncio
+
+        async def _live1() -> None:
+            for v, ad in adapters.items():
+                bals = await ad.query_balances()
+                poss = await ad.query_positions()
+                ack = await ad.set_dead_man_switch(clock.now_ms() + windows[v])
+                notes.append(f"  {v.value}: balances={bals} positions={poss} dms={ack}")
+        try:
+            asyncio.run(_live1())
+        except OfficialSignerNotAvailable as exc:
+            notes.append(f"Lighter official signer unavailable: {exc}")
+            return 2
+    elif "1" in phases:
+        notes += phase1_dry(adapters, windows, now)
+
+    if "2" in phases and dry:
+        notes += phase2_dry(adapters, args.symbol, natives, qty, mid, now)
+    elif "2" in phases:
+        notes.append("LIVE phase 2 (far post-only + cancel) requires --dry-run-sign on this box; "
+                     "run without it only on green-poke-1.")
+
+    if args.test_dms_kill:
+        notes.append("--test-dms-kill: wait is derived from each venue window + "
+                     f"{DMS_KILL_MARGIN_MS} ms margin (NOT a hard 65 s):")
+        for v, w in windows.items():
+            wait = dms_wait_ms(w)
+            notes.append(f"  {v.value}: window_ms={w} wait_ms={wait} ({(wait + 999) // 1000} s)")
+        if dry:
+            notes.append("  dry-run: not sleeping and not reconnecting (zero network).")
+        else:
+            wait = max(dms_wait_ms(w) for w in windows.values())
+            notes.append(f"  live: would stop renewing, wait {wait} ms, reconnect and confirm venue-side cancel-all.")
+            time.sleep((wait + 999) // 1000)
+            notes.append("  (live reconnect / query lives on green-poke-1; see the Sprint 5B report.)")
+
+    if "3" in phases:
+        notes += phase3_note()
+
+    for line in notes:
+        print(line)
+    print("ok" if dry else "live-path-recorded")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -32,10 +32,11 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from trader_core.aggregator import MultiVenueAggregator, VenueRuntimeConfig  # noqa: E402
 from trader_core.clock import FakeClock  # noqa: E402
-from trader_core.coordinator import ACTIVE, CoordinatorConfig, GroupStatus, PairCoordinator  # noqa: E402
+from trader_core.coordinator import CoordinatorConfig, GroupStatus, PairCoordinator  # noqa: E402
 from trader_core.dec import ZERO, dstr  # noqa: E402
-from trader_core.evaluator import BasisTracker, EvaluatorConfig, evaluate_all  # noqa: E402
-from trader_core.models import ExecutionMode, OpportunityStatus, VenueId  # noqa: E402
+from trader_core.decision_loop import DecisionLoop, DecisionLoopConfig  # noqa: E402
+from trader_core.evaluator import EvaluatorConfig  # noqa: E402
+from trader_core.models import ExecutionMode, VenueId  # noqa: E402
 from trader_core.oms import LegRole, OmsConfig, OrderManager, OrderStatus  # noqa: E402
 from trader_core.oms_store import SqliteOmsStore  # noqa: E402
 from trader_core.paper_exchange import PaperExchange, default_rules  # noqa: E402
@@ -143,22 +144,24 @@ def run(args: argparse.Namespace) -> dict:
     coins = sorted(set(VENUE_COLLATERAL.values()))
     peg_fn = (lambda: StablecoinPegState({c: Decimal(1) for c in coins}, clock.now_ms(),
                                          "REPLAY ASSUMPTION: 1.0 USD (no peg data recorded)"))
-    co = PairCoordinator(oms, risk, registry, clock, agg.state, CoordinatorConfig(), peg_fn=peg_fn)
-    basis = BasisTracker(window_ms=3_600_000, min_samples=args.basis_min_samples)
-
-    q = Decimal(args.q_usd)
+    loop_cfg = DecisionLoopConfig(policy=args.policy, q_usd=Decimal(args.q_usd), hold_ms=args.hold_s * 1000,
+                                  every_ms=args.every_s * 1000, decide_ms=args.decide_ms,
+                                  warmup_ms=args.warmup_s * 1000, min_net_bps=Decimal(args.min_net_bps),
+                                  basis_min_samples=args.basis_min_samples, close_mode=args.close_mode)
+    co = PairCoordinator(oms, risk, registry, clock, agg.state, CoordinatorConfig(close_mode=loop_cfg.close_mode),
+                         peg_fn=peg_fn)
+    q = loop_cfg.q_usd
     m = ReplayMetrics(source=source, mode=args.modes, policy=args.policy)
-    m.notes += [f"preset={args.preset} lighter_tier={args.lighter_tier} q_usd={q} hold_s={args.hold_s}",
+    m.notes += [f"preset={args.preset} lighter_tier={args.lighter_tier} q_usd={q} hold_s={args.hold_s} "
+                f"close_mode={args.close_mode}",
                 "peg = 1.0 USD assumed for USDC/USDG (replay has no peg feed)",
                 "paper engine: no queue model, no book depletion by own fills, deterministic latency"]
     if args.sqlite:
         m.notes.append(f"L1-anchored synthetic ladder from 4A summaries (depth haircut {args.depth_haircut}); "
                        "sample-and-hold between ~5 s samples")
-    opened_at: dict[str, int] = {}
+    loop = DecisionLoop(clock, registry, agg, ev_cfg=ev_cfg, risk=risk, oms=oms, co=co, cfg=loop_cfg, metrics=m)
     fi = 0
     next_hb = start
-    next_dec = start + args.warmup_s * 1000
-    last_open = -10**18
     end = last + 1
     drain_end = None
     while True:
@@ -171,58 +174,11 @@ def run(args: argparse.Namespace) -> dict:
             for v in VenueId:
                 agg.on_message(v, {"type": "replay_heartbeat"})
             next_hb = now + 500
-        co.step()
-        st = agg.state()
-        marks = co.marks(st)
-        expo = ZERO
-        for s in oms.positions.symbols():
-            ms = [marks[(v, s)] for v in VenueId if (v, s) in marks]
-            if ms:
-                expo += abs(oms.positions.net_base(s) * (sum(ms) / len(ms)))
-        m.peak_net_exposure_usd = max(m.peak_net_exposure_usd, expo)
-        if drain_end is None and now >= next_dec and now < end:
-            next_dec = now + args.decide_ms
-            res = evaluate_all(st, registry, [q], basis.snapshot(now), ev_cfg)
-            basis.observe(st, registry, q)
-            m.decisions += 1
-            for gid, t0 in list(opened_at.items()):
-                if now - t0 >= args.hold_s * 1000 and co.groups[gid].status is GroupStatus.OPEN:
-                    co.close(gid)
-                    opened_at.pop(gid)
-            busy = {g.symbol for g in co.groups.values() if g.status in ACTIVE or g.status is GroupStatus.OPEN}
-            cand = None
-            if args.policy == "arbitrage":
-                for o in res.arbitrage:
-                    if o.status is OpportunityStatus.OK and (o.risk_adjusted_net_bps or ZERO) > Decimal(args.min_net_bps) \
-                            and o.canonical_symbol not in busy:
-                        cand = o
-                        break
-            elif now - last_open >= args.every_s * 1000:
-                for o in res.low_wear_hedge:
-                    if o.status in (OpportunityStatus.OK, OpportunityStatus.BASIS_WARMUP) and o.net_bps is not None \
-                            and o.canonical_symbol not in busy:
-                        cand = o
-                        break
-            if cand is not None:
-                r = co.open(cand)
-                last_open = now
-                if r.approved:
-                    m.intents_approved += 1
-                    m.theoretical_open_spread_bps_sum += cand.open_spread_bps or ZERO
-                    m.theoretical_net_bps_sum += cand.net_bps or ZERO
-                    m.theoretical_wear_bps_sum += cand.round_trip_wear_bps or ZERO
-                    opened_at[r.group_id] = now
-                else:
-                    m.intents_rejected += 1
-                    for c in r.decision.reject_reasons:
-                        m.reject_codes[c] = m.reject_codes.get(c, 0) + 1
+        loop.step(horizon_ms=end)
         if drain_end is None and now >= end:
-            for gid in list(opened_at):
-                if co.groups[gid].status is GroupStatus.OPEN:
-                    co.close(gid)
+            loop.begin_drain()
             drain_end = now + args.drain_s * 1000
-        if drain_end is not None and (now >= drain_end or not any(g.status in ACTIVE for g in co.groups.values())
-                                      and not oms.open_orders()):
+        if drain_end is not None and (now >= drain_end or loop.drained()):
             break
         nxt = [now + args.step_ms, next_hb]
         if fi < len(feed):
@@ -331,6 +287,8 @@ def main() -> int:
     ap.add_argument("--drain-s", type=int, default=30)
     ap.add_argument("--depth-haircut", default="0.1", help="share of recorded visible depth used for the ladder")
     ap.add_argument("--basis-min-samples", type=int, default=10)
+    ap.add_argument("--close-mode", default="dual_taker", choices=("dual_taker", "maker_first"),
+                    help="low-wear close: dual IOC both legs, or Arcus maker first with taker fallback")
     ap.add_argument("--out-dir", default=None, help="default reports/paper_replay_<wall ms>")
     args = ap.parse_args()
     args.out_dir = args.out_dir or str(ROOT / "reports" / f"paper_replay_{time.time_ns() // 1_000_000}")

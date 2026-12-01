@@ -112,13 +112,13 @@ def build(args: argparse.Namespace, clock: Clock):  # noqa: ANN201
     cfg = LivePaperConfig(policy=args.policy, q_usd=Decimal(args.q_usd), hold_ms=args.hold_s * 1000,
                           every_ms=args.every_s * 1000, decide_ms=args.decide_ms, warmup_ms=args.warmup_s * 1000,
                           min_net_bps=Decimal(args.min_net_bps), basis_min_samples=args.basis_min_samples,
-                          pairs=parse_pairs(args.pairs))
+                          pairs=parse_pairs(args.pairs), close_mode=args.close_mode)
     return registry, preset, ev, limits, agg, natives, lat, cfg
 
 
 def notes_for(args: argparse.Namespace, ev: EvaluatorConfig, mode_line: str) -> list[str]:
     return [f"preset={args.preset} lighter_tier={args.lighter_tier} q_usd={args.q_usd} hold_s={args.hold_s} "
-            f"policy={args.policy} modes={args.modes} pairs={args.pairs or 'all'}",
+            f"policy={args.policy} modes={args.modes} pairs={args.pairs or 'all'} close_mode={args.close_mode}",
             f"latency_bps_per_ms={ev.latency_bps_per_ms} (evaluator penalty; placeholder unless overridden) "
             f"network_latency_ms={dict((v.value, n) for v, n in ev.network_latency_ms.items())}",
             mode_line,
@@ -315,6 +315,8 @@ def make_parser() -> argparse.ArgumentParser:
     ap.add_argument("--skip-spec-check", action="store_true", help="skip the startup REST spec check")
     ap.add_argument("--no-hl-reconcile", action="store_true", help="disable the 60 s HL REST l2Book reconciliation")
     ap.add_argument("--no-peg", action="store_true", help="no peg feed (cross-stablecoin opens then fail closed)")
+    ap.add_argument("--close-mode", default="dual_taker", choices=("dual_taker", "maker_first"),
+                    help="low-wear close: dual IOC both legs, or Arcus maker first with taker fallback")
     return ap
 
 

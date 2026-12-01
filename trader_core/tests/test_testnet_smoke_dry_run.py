@@ -1,6 +1,7 @@
 """Sprint 5B: run_testnet_smoke.py --dry-run-sign stays offline; redaction; derived DMS wait."""
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import os
 import sys
@@ -100,22 +101,22 @@ def test_phase2_place_floors_buy_to_tick_for_mid_60378_5(tmp_path: Path, monkeyp
     from trader_core.models import Side, VenueId
 
     class _Fake:
-        def submit_order(self, order):
+        async def submit_order(self, order):
             self.order = order
-        def cancel_order(self, order):
+        async def cancel_order(self, order):
             pass
 
     _isolate_env(monkeypatch, tmp_path)
     m = _mod()
     fake = _Fake()
     mid = Decimal("60378.5")
-    notes = m.phase2_place(
+    notes = asyncio.run(m.phase2_place(
         {VenueId.LIGHTER: fake}, "BTC", {VenueId.LIGHTER: "BTC"},
         Decimal("20"), {VenueId.LIGHTER: mid},
         {VenueId.LIGHTER: {"tick": Decimal("0.1"), "lot": Decimal("0.0001"),
                            "min_base": Decimal("0"), "min_quote": Decimal("0")}},
         1, dry=True,
-    )
+    ))
     assert fake.order.request.price == Decimal("57359.5")
     assert fake.order.request.side is Side.BUY
     assert "far=57359.5" in "\n".join(notes)

@@ -16,13 +16,20 @@ pure-Python library. This module therefore talks only to an injectable :class:`L
 * :class:`OfficialLighterSigner` is a documented stub that raises :class:`OfficialSignerNotAvailable`
   explaining the license / security boundary. The operator may later inject a signer they have reviewed.
 * Tests and ``--dry-run-sign`` use a fake signer (or report that no official signer is injected).
-* Nonce and ``client_order_index`` come from the OMS persisted cursors (``1 <= index <= 2**48-1``).
-* Scheduled cancel-all uses a **separate, non-whitelisted** API-key slot (official 71003 rule).
+* ``client_order_index`` comes from the OMS persisted cursors (``1 <= index <= 2**48-1``).
+* Live nonces are allocated per API-key slot by :meth:`LighterExecution._allocate_nonce`
+  from official ``GET /api/v1/nextNonce`` (response field ``nonce``). The venue nonce is
+  the source of truth; an OMS-persisted ``order.nonce`` / ``cancel_nonce`` is used only
+  when it equals the venue next nonce, otherwise it is overwritten so OMS can reconcile.
+  ``--dry-run-sign`` uses per-slot local counters and never fetches.
+* Scheduled cancel-all uses a **separate, non-whitelisted** API-key slot (official 71003 rule)
+  and official ``NilMarketIndex`` 255 (all markets; not a real market id such as RH 4096).
 
 ``dry_run=True`` builds the unsigned payload and calls the injected signer locally; it never opens a socket.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
 from decimal import Decimal
@@ -34,7 +41,8 @@ from trader_core.clock import Clock
 from trader_core.dec import ZERO, loads as dec_loads
 from trader_core.exec_base import (DEFAULT_LIGHTER_PROFILE, BusinessRejectError, DeadManAck, DeploymentProfile,
                                    EnvironmentGuard, EnvironmentViolation, ExecutionError, QueryResult,
-                                   VenueBalance, VenuePosition, make_error, validate_lighter_api_key_index)
+                                   RetryableNetworkError, VenueBalance, VenuePosition, make_error,
+                                   validate_lighter_api_key_index)
 from trader_core.lighter_rest import (find_order, parse_balances, parse_next_nonce, parse_positions)
 from trader_core.models import Side, VenueId
 from trader_core.oms import (EventKind, ExchangeEvent, FillReport, LIGHTER_MAX_NONCE, OrderSnapshot, TimeInForce,
@@ -51,6 +59,23 @@ REQUEST_TIMEOUT_S = 10
 TX_L2_CREATE_ORDER = 14
 TX_L2_CANCEL_ORDER = 15
 TX_L2_CANCEL_ALL_ORDERS = 16
+# Official lighter-go NilMarketIndex (int64): all-markets sentinel. 255 is never a real
+# market id; RH BTC market_id 4096 is a regular market. Scheduled cancel-all must use 255.
+LIGHTER_CANCEL_ALL_MARKET_INDEX = 255
+# Official nonce-class sendTx codes (data-structures-constants-and-errors.md). 20001 is
+# AppErrInvalidParam (not a nonce error).
+LIGHTER_NONCE_ERROR_CODES = frozenset({21101, 21104, 21105})
+
+
+def _as_int_code(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    try:
+        return int(str(raw))
+    except (TypeError, ValueError):
+        return None
 # Official wasm-signer.md / signing-transactions.md enums
 TIF_WIRE = {TimeInForce.IOC: 0, TimeInForce.GTT: 1, TimeInForce.POST_ONLY: 2}
 ORDER_TYPE_LIMIT = 0
@@ -272,6 +297,13 @@ class LighterExecution:
         self._session: Any = None
         self._events: list[ExchangeEvent] = []
         self.signed: list[dict[str, Any]] = []
+        # Per-key-slot next nonce (trade vs DMS are independent). Missing key => not yet fetched
+        # (live) or not yet started (dry-run local counter).
+        self._nonce_next: dict[int, int] = {}
+        self._nonce_locks: dict[int, asyncio.Lock] = {
+            self.api_key_index: asyncio.Lock(),
+            self.dms_key_index: asyncio.Lock(),
+        }
 
     def __repr__(self) -> str:
         return f"LighterExecution(dry_run={self.dry_run}, chain_id={self.chain_id}, rest={self.rest_url!r})"
@@ -327,19 +359,99 @@ class LighterExecution:
         return rec
 
     def sign_schedule_cancel(self, deadline_ms: int | None, nonce: int) -> dict[str, Any]:
-        # Official: TIF 0 immediate, 1 scheduled (time in ms), 2 abort; market 255 = all markets.
+        # Official: TIF 0 immediate, 1 scheduled (time in ms), 2 abort;
+        # CancelAllMarketIndex 255 = NilMarketIndex (all markets; never a real id such as 4096).
         if deadline_ms is None:
             tif, time_ms = 2, 0
         else:
             tif, time_ms = 1, int(deadline_ms)
         tx_info = self.signer.sign_cancel_all_orders(
-            time_in_force=tif, time=time_ms, cancel_all_market_index=255, nonce=nonce,
+            time_in_force=tif, time=time_ms, cancel_all_market_index=LIGHTER_CANCEL_ALL_MARKET_INDEX, nonce=nonce,
             api_key_index=self.dms_key_index, account_index=self.account_index,
         )
         rec = {"txType": TX_L2_CANCEL_ALL_ORDERS, "txInfo": tx_info, "nonce": nonce,
                "api_key_index": self.dms_key_index, "timeInForce": tif, "time": time_ms}
         self.signed.append({k: rec[k] for k in rec if k != "txInfo"})
         return rec
+
+
+    def _slot_lock(self, key_index: int) -> asyncio.Lock:
+        lock = self._nonce_locks.get(key_index)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._nonce_locks[key_index] = lock
+        return lock
+
+    def _confirm_nonce(self, key_index: int, used: int) -> None:
+        self._nonce_next[key_index] = used + 1
+
+    def _invalidate_nonce(self, key_index: int) -> None:
+        self._nonce_next.pop(key_index, None)
+
+    async def _allocate_nonce(self, key_index: int, *, preferred: int | None = None) -> int:
+        """Return the next nonce for ``key_index``.
+
+        Live: on first use, ``GET /api/v1/nextNonce?account_index=&api_key_index=`` and
+        cache official ``nonce``. After a successful send, the cache is ``used + 1``.
+        An OMS-persisted ``preferred`` nonce is used only when it equals the venue next
+        nonce (venue is the source of truth). Dry-run: no network; start each slot at 0
+        and honour ``preferred`` when it is at least the local cursor.
+        """
+        if self.dry_run:
+            cursor = self._nonce_next.get(key_index, 0)
+            if preferred is not None:
+                if not (0 <= preferred <= LIGHTER_MAX_NONCE):
+                    raise BusinessRejectError(self.venue, f"nonce {preferred} outside 0..2^48-1")
+                return preferred if preferred >= cursor else cursor
+            return cursor
+        if key_index not in self._nonce_next:
+            body = await self._get("/api/v1/nextNonce", {
+                "account_index": str(self.account_index),
+                "api_key_index": str(key_index),
+            })
+            nxt = parse_next_nonce(body)
+            if nxt is None:
+                raise ExecutionError(self.venue, "GET /api/v1/nextNonce did not return official field nonce")
+            if not (0 <= nxt <= LIGHTER_MAX_NONCE):
+                raise BusinessRejectError(self.venue, f"nonce {nxt} outside 0..2^48-1")
+            self._nonce_next[key_index] = nxt
+        n = self._nonce_next[key_index]
+        # Venue SoT: ignore a stale or skipped OMS hint; the snapshot is stamped by the caller.
+        return n
+
+    def _is_nonce_error(self, exc: ExecutionError) -> bool:
+        code = _as_int_code(getattr(exc, "code", None))
+        if code in LIGHTER_NONCE_ERROR_CODES:
+            return True
+        msg = str(exc).lower()
+        return "invalid nonce" in msg or "account nonce not found" in msg or "nonce is not increasing" in msg
+
+    def _should_invalidate_nonce(self, exc: BaseException) -> bool:
+        if isinstance(exc, RetryableNetworkError):
+            return True
+        if isinstance(exc, ExecutionError):
+            if self._is_nonce_error(exc):
+                return True
+            # Known non-nonce business reject: keep the slot at the unused nonce (not consumed).
+            if isinstance(exc, BusinessRejectError) and exc.code is not None:
+                return False
+            # Unknown ExecutionError (no venue code, or unclassified): re-fetch nextNonce.
+            return exc.code is None
+        return True
+
+    async def _submit_signed(self, rec: Mapping[str, Any], key_index: int) -> Any:
+        """Send a signed tx and advance or invalidate the slot nonce under the per-slot lock."""
+        if self.dry_run:
+            self._confirm_nonce(key_index, int(rec["nonce"]))
+            return rec
+        try:
+            out = await self._send_tx(rec)
+        except Exception as exc:  # noqa: BLE001
+            if self._should_invalidate_nonce(exc):
+                self._invalidate_nonce(key_index)
+            raise
+        self._confirm_nonce(key_index, int(rec["nonce"]))
+        return out
 
     async def _send_tx(self, rec: Mapping[str, Any]) -> Any:
         if self.dry_run:
@@ -350,19 +462,24 @@ class LighterExecution:
             import aiohttp
             if self._session is None:
                 self._session = aiohttp.ClientSession()
-            # official signing-transactions.md: POST /api/v1/sendTx with txType + txInfo
-            async with self._session.post(self.rest_url + "/api/v1/sendTx",
-                                          json={"txType": rec["txType"], "txInfo": rec["txInfo"]},
-                                          timeout=aiohttp.ClientTimeout(total=self.request_timeout_s)) as resp:
+            # Official sendTx: application/x-www-form-urlencoded fields tx_type, tx_info.
+            # Optional price_protection defaults to true when omitted (official OpenAPI).
+            async with self._session.post(
+                self.rest_url + "/api/v1/sendTx",
+                data={"tx_type": str(rec["txType"]), "tx_info": rec["txInfo"]},
+                timeout=aiohttp.ClientTimeout(total=self.request_timeout_s),
+            ) as resp:
                 text = await resp.text()
-                if resp.status >= 400:
-                    raise make_error(self.venue, text[:300], http_status=resp.status)
+                data: Any
                 try:
                     data = dec_loads(text) if text else {}
                 except json.JSONDecodeError:
                     data = {"raw": text}
-                if isinstance(data, dict) and data.get("code") not in (None, 200, "200"):
-                    raise make_error(self.venue, text[:300], code=data.get("code"), http_status=resp.status)
+                code = _as_int_code(data.get("code")) if isinstance(data, dict) else None
+                if resp.status >= 400:
+                    raise make_error(self.venue, text[:300], code=code, http_status=resp.status)
+                if isinstance(data, dict) and code not in (None, 200):
+                    raise make_error(self.venue, text[:300], code=code, http_status=resp.status)
                 return data
         except ExecutionError:
             raise
@@ -395,16 +512,22 @@ class LighterExecution:
             raise make_error(self.venue, f"{type(exc).__name__}: {exc}", exc=exc) from exc
 
     async def submit_order(self, order: OrderSnapshot) -> None:
-        rec = self.sign_create(order)
-        if self.dry_run:
-            return
-        await self._send_tx(rec)
+        async with self._slot_lock(self.api_key_index):
+            n = await self._allocate_nonce(self.api_key_index, preferred=order.nonce)
+            if order.nonce != n:
+                # Frozen OMS snapshot: stamp the venue nonce in place so the same object can be persisted.
+                object.__setattr__(order, "nonce", n)
+            rec = self.sign_create(order)
+            await self._submit_signed(rec, self.api_key_index)
 
     async def cancel_order(self, order: OrderSnapshot) -> None:
-        rec = self.sign_cancel(order)
-        if self.dry_run:
-            return
-        await self._send_tx(rec)
+        async with self._slot_lock(self.api_key_index):
+            # Cancel is its own tx on the trade slot; do not reuse the create nonce.
+            n = await self._allocate_nonce(self.api_key_index, preferred=order.cancel_nonce)
+            if order.cancel_nonce != n:
+                object.__setattr__(order, "cancel_nonce", n)
+            rec = self.sign_cancel(order)
+            await self._submit_signed(rec, self.api_key_index)
 
     async def query_order(self, client_order_id: str) -> QueryResult:
         if self.dry_run:
@@ -455,12 +578,11 @@ class LighterExecution:
         return tuple(VenueBalance(self.venue, r["asset"], r["total"], r["available"]) for r in rows)
 
     async def set_dead_man_switch(self, deadline_ms: int | None, *, nonce: int | None = None) -> DeadManAck:
-        n = 0 if nonce is None else nonce
-        rec = self.sign_schedule_cancel(deadline_ms, n)
-        if self.dry_run:
+        async with self._slot_lock(self.dms_key_index):
+            n = await self._allocate_nonce(self.dms_key_index, preferred=nonce)
+            rec = self.sign_schedule_cancel(deadline_ms, n)
+            await self._submit_signed(rec, self.dms_key_index)
             return DeadManAck(self.venue, deadline_ms, self.clock.now_ms())
-        await self._send_tx(rec)
-        return DeadManAck(self.venue, deadline_ms, self.clock.now_ms())
 
     async def aclose(self) -> None:
         if self._session is not None:

@@ -314,12 +314,21 @@ def mid_from_top(best_bid: Decimal | None, best_ask: Decimal | None) -> Decimal 
 
 
 def parse_next_nonce(body: Any) -> int | None:
+    """Parse official GET /api/v1/nextNonce body.
+
+    Official OpenAPI ``NextNonce`` (docs.lighter.xyz/api/api-keys/nextnonce.md) requires
+    ``code`` and ``nonce`` (int64). The field name is ``nonce``, not ``next_nonce``.
+    An unofficial ``next_nonce`` key is accepted only as a last-resort alias for older
+    local fixtures; it is not an official field.
+    """
     doc = _as_mapping(body, "nextNonce")
-    nxt = doc.get("next_nonce")
-    if nxt is None:
+    raw = doc.get("nonce")
+    if raw is None:
+        raw = doc.get("next_nonce")  # unofficial alias, not in the official schema
+    if raw is None:
         return None
     try:
-        return _int(nxt, "next_nonce")
+        return _int(raw, "nonce")
     except ValueError:
         return None
 

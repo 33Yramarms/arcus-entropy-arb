@@ -291,3 +291,67 @@ func TestSingleKeyModeSignsAllKindsOnTradeIndex(t *testing.T) {
 		t.Fatalf("unloaded index in single-key mode should be refused: %d %s", bad.Code, bad.Body.String())
 	}
 }
+
+
+func TestSignCreateMarketOrderIocPassesThrough(t *testing.T) {
+	svc := testService(t)
+	h := svc.routes()
+	ok := postJSON(t, h, "/v1/sign/create-order", map[string]any{
+		"market_index": 4096, "client_order_index": 7, "base_amount": 100, "price": 604649,
+		"is_ask": 1, "order_type": 1, "time_in_force": 0, "reduce_only": 0,
+		"trigger_price": 0, "order_expiry": 0, "nonce": int64(1),
+		"api_key_index": 4, "account_index": 1, "chain_id": 300,
+	})
+	if ok.Code != 200 {
+		t.Fatalf("MARKET+IOC+expiry 0+trigger 0 should sign: %d %s", ok.Code, ok.Body.String())
+	}
+	var created map[string]any
+	if err := json.Unmarshal(ok.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	txInfo, _ := created["txInfo"].(string)
+	if txInfo == "" {
+		t.Fatalf("missing txInfo: %v", created)
+	}
+	// txInfo is official L2CreateOrderTxInfo JSON (plus SignedHash stripped). Type must be MarketOrder=1.
+	var info map[string]any
+	if err := json.Unmarshal([]byte(txInfo), &info); err != nil {
+		t.Fatalf("txInfo is not JSON: %v %s", err, txInfo)
+	}
+	if typ, _ := info["Type"].(float64); typ != 1 {
+		// official typo / field name fallback
+		if typ2, _ := info["type"].(float64); typ2 != 1 {
+			t.Fatalf("signed Type=%v want MarketOrder=1; keys=%v", info["Type"], keysOf(info))
+		}
+	}
+
+	// Official Validate(): MarketOrder + GTT is rejected.
+	badTIF := postJSON(t, h, "/v1/sign/create-order", map[string]any{
+		"market_index": 4096, "client_order_index": 8, "base_amount": 100, "price": 604649,
+		"is_ask": 1, "order_type": 1, "time_in_force": 1, "reduce_only": 0,
+		"trigger_price": 0, "order_expiry": 0, "nonce": int64(2),
+		"api_key_index": 4, "account_index": 1, "chain_id": 300,
+	})
+	if badTIF.Code == 200 {
+		t.Fatalf("MARKET + GTT should fail Validate(): %s", badTIF.Body.String())
+	}
+
+	// Official Validate(): MarketOrder expiry must be NilOrderExpiry (0).
+	badExp := postJSON(t, h, "/v1/sign/create-order", map[string]any{
+		"market_index": 4096, "client_order_index": 9, "base_amount": 100, "price": 604649,
+		"is_ask": 1, "order_type": 1, "time_in_force": 0, "reduce_only": 0,
+		"trigger_price": 0, "order_expiry": time.Now().Add(10 * time.Minute).UnixMilli(), "nonce": int64(3),
+		"api_key_index": 4, "account_index": 1, "chain_id": 300,
+	})
+	if badExp.Code == 200 {
+		t.Fatalf("MARKET + non-zero expiry should fail Validate(): %s", badExp.Body.String())
+	}
+}
+
+func keysOf(m map[string]any) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}

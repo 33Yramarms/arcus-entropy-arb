@@ -516,3 +516,235 @@ def test_is_cancel_already_gone_uses_business_reject_taxonomy() -> None:
     assert not m._is_cancel_already_gone(RetryableNetworkError(VenueId.ARCUS, "timeout"))
     assert not m._is_cancel_already_gone(RateLimitError(VenueId.ARCUS, "slow down", http_status=429))
     assert not m._is_cancel_already_gone(BusinessRejectError(VenueId.ARCUS, "insufficient margin"))
+
+
+
+def test_dms_accepts_canceled_expired_unfilled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from decimal import Decimal
+    from trader_core.clock import FakeClock
+    from trader_core.exec_base import DeadManAck
+    from trader_core.models import VenueId
+    from trader_core.oms import OrderStatus, QueryResult, VenueOrderState
+    from conftest import T0
+
+    _isolate_env(monkeypatch, tmp_path)
+    m = _mod()
+    clock = FakeClock(T0)
+    D = Decimal
+
+    class Fake:
+        def __init__(self) -> None:
+            self.venue = VenueId.LIGHTER
+            self.orders: dict = {}
+            self.canceled: list[str] = []
+            self.armed: int | None = None
+            self.disarmed = False
+
+        async def submit_order(self, order):
+            self.orders[order.client_order_id] = VenueOrderState(
+                order.client_order_id, OrderStatus.ACKED, D(0), (), None, "open")
+
+        async def query_order(self, cid: str):
+            vs = self.orders.get(cid)
+            if (vs is not None and self.armed is not None
+                    and clock.now_ms() >= self.armed and vs.status is OrderStatus.ACKED):
+                vs = VenueOrderState(cid, OrderStatus.EXPIRED, D(0), (), None, "canceled-expired")
+                self.orders[cid] = vs
+            return QueryResult(found=vs)
+
+        async def set_dead_man_switch(self, deadline_ms):
+            if deadline_ms is None:
+                self.disarmed = True
+                self.armed = None
+            else:
+                self.armed = deadline_ms
+                self.disarmed = False
+            return DeadManAck(self.venue, deadline_ms, clock.now_ms())
+
+        async def cancel_order(self, order):
+            self.canceled.append(order.client_order_id)
+
+        async def query_positions(self):
+            return ()
+
+        async def query_balances(self):
+            return ()
+
+    async def advance(ms: int) -> None:
+        clock.advance(ms)
+
+    fake = Fake()
+    specs = {VenueId.LIGHTER: {"tick": D("0.1"), "lot": D("0.0001"), "min_base": D(0), "min_quote": D(0)}}
+    notes = asyncio.run(m.run_dms_kill(
+        {VenueId.LIGHTER: fake}, "BTC", {VenueId.LIGHTER: "BTC"},
+        D("20"), {VenueId.LIGHTER: D("60000")}, specs, {VenueId.LIGHTER: 360_000}, clock,
+        dry=False, sleep_ms=advance,
+    ))
+    text = "\n".join(notes)
+    assert "EXPIRED" in text and "canceled-expired" in text and "filled_qty=0" in text
+    assert fake.disarmed and fake.canceled == []
+
+
+def test_dms_post_window_poll_waits_30s_for_canceled_expired(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """8s post-window poll would miss a cancel that lands at +8.5s; 30s accepts it."""
+    from decimal import Decimal
+    from trader_core.clock import FakeClock
+    from trader_core.exec_base import DeadManAck
+    from trader_core.models import VenueId
+    from trader_core.oms import OrderStatus, QueryResult, VenueOrderState
+    from conftest import T0
+
+    _isolate_env(monkeypatch, tmp_path)
+    m = _mod()
+    clock = FakeClock(T0)
+    D = Decimal
+    assert m.DMS_POST_WINDOW_POLL_TIMEOUT_MS == 30_000
+    assert m.POLL_TIMEOUT_MS == 8_000
+    # Cancel becomes visible 8.5s after the post-window poll starts (wait_ms = window+5s).
+    lag_after_wait_ms = 8_500
+
+    class Fake:
+        def __init__(self) -> None:
+            self.venue = VenueId.ARCUS
+            self.orders: dict = {}
+            self.canceled: list[str] = []
+            self.armed: int | None = None
+            self.disarmed = False
+
+        async def submit_order(self, order):
+            self.orders[order.client_order_id] = VenueOrderState(
+                order.client_order_id, OrderStatus.ACKED, D(0), (), None, "open")
+
+        async def query_order(self, cid: str):
+            vs = self.orders.get(cid)
+            # post-place poll runs before the window; only flip after wait + 8.5s
+            visible_at = T0 + m.dms_wait_ms(60_000) + lag_after_wait_ms
+            if (vs is not None and vs.status is OrderStatus.ACKED and clock.now_ms() >= visible_at):
+                vs = VenueOrderState(cid, OrderStatus.EXPIRED, D(0), (), None, "canceled-expired")
+                self.orders[cid] = vs
+            return QueryResult(found=vs)
+
+        async def set_dead_man_switch(self, deadline_ms):
+            if deadline_ms is None:
+                self.disarmed = True
+                self.armed = None
+            else:
+                self.armed = deadline_ms
+            return DeadManAck(self.venue, deadline_ms, clock.now_ms())
+
+        async def cancel_order(self, order):
+            self.canceled.append(order.client_order_id)
+
+        async def query_positions(self):
+            return ()
+
+        async def query_balances(self):
+            return ()
+
+    async def advance(ms: int) -> None:
+        clock.advance(ms)
+
+    fake = Fake()
+    specs = {VenueId.ARCUS: {"tick": D("0.1"), "lot": D("0.0001"), "min_base": D(0), "min_quote": D(0)}}
+    notes = asyncio.run(m.run_dms_kill(
+        {VenueId.ARCUS: fake}, "BTC", {VenueId.ARCUS: "BTC-USD"},
+        D("20"), {VenueId.ARCUS: D("60000")}, specs, {VenueId.ARCUS: 60_000}, clock,
+        dry=False, sleep_ms=advance,
+    ))
+    text = "\n".join(notes)
+    assert "canceled-expired" in text and fake.canceled == []
+    # window+5s + 8.5s of post-window polling
+    assert clock.now_ms() == T0 + 65_000 + lag_after_wait_ms
+
+
+def test_parse_slippage_bps_default_and_bounds() -> None:
+    from decimal import Decimal
+    m = _mod()
+    assert m.parse_slippage_bps("50") == Decimal("50") == m.SLIPPAGE_BPS_DEFAULT
+    assert m.parse_slippage_bps(Decimal("12.5")) == Decimal("12.5")
+    assert m.parse_slippage_bps("500") == m.SLIPPAGE_BPS_MAX
+    for raw in ("0", "-1", "501", "abc"):
+        try:
+            m.parse_slippage_bps(raw)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {raw!r}")
+
+
+def test_slippage_bps_cli_rejects_out_of_range(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_env(monkeypatch, tmp_path)
+    m = _mod()
+    with pytest.raises(SystemExit, match="slippage-bps"):
+        m.main(["--dry-run-sign", "--venues", "arcus,lighter", "--symbol", "BTC",
+                "--q-usd", "20", "--slippage-bps", "0"])
+
+
+def test_phase3_uses_arcus_tops_and_slippage_bps(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from decimal import Decimal
+    from trader_core.clock import FakeClock
+    from trader_core.exec_base import VenueBalance, VenuePosition
+    from trader_core.models import Side, VenueId
+    from trader_core.oms import OrderStatus, QueryResult, VenueOrderState
+    from trader_core.order_align import protective_ioc_price
+    from conftest import T0
+
+    _isolate_env(monkeypatch, tmp_path)
+    m = _mod()
+    clock = FakeClock(T0)
+    D = Decimal
+    open_px: dict = {}
+
+    class Fake:
+        def __init__(self, venue: VenueId, native: str) -> None:
+            self.venue, self.native = venue, native
+            self.orders: dict = {}
+            self.pos = D(0)
+
+        async def submit_order(self, order):
+            if not order.request.reduce_only:
+                open_px[self.venue] = order.request.price
+                self.pos = order.request.qty if order.request.side is Side.BUY else -order.request.qty
+            else:
+                self.pos = D(0)
+            self.orders[order.client_order_id] = VenueOrderState(
+                order.client_order_id, OrderStatus.FILLED, order.request.qty, (), None, "filled")
+
+        async def query_order(self, cid: str):
+            return QueryResult(found=self.orders.get(cid))
+
+        async def query_positions(self):
+            return (VenuePosition(self.venue, self.native, self.pos, D("60000") if self.pos else None),)
+
+        async def query_balances(self):
+            return (VenueBalance(self.venue, "USDC", D("500"), D("500")),)
+
+        async def query_account_trades(self, **kw):
+            return {"code": 200, "trades": []}
+
+    fakes = {VenueId.ARCUS: Fake(VenueId.ARCUS, "BTC-USD")}
+    specs = {VenueId.ARCUS: {"tick": D("0.1"), "lot": D("0.0001"), "min_base": D(0), "min_quote": D(0)}}
+    tops = {VenueId.ARCUS: (D("59990.0"), D("60010.0"))}
+    notes = asyncio.run(m.run_phase3_roundtrip(
+        fakes, "BTC", {VenueId.ARCUS: "BTC-USD"}, D("20"), {VenueId.ARCUS: D("60000")},
+        specs, tops, clock, dry=False, slippage_bps=D("100"),
+    ))
+    want = protective_ioc_price(D("60010.0"), D("0.1"), Side.BUY, bps=D("100"))
+    mid_based = protective_ioc_price(D("60000"), D("0.1"), Side.BUY, bps=D("50"))
+    assert open_px[VenueId.ARCUS] == want
+    assert open_px[VenueId.ARCUS] != mid_based
+    assert "protective limit 100 bps" in "\n".join(notes)
+
+
+def test_dry_run_sign_reports_default_slippage_bps(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_env(monkeypatch, tmp_path)
+    m = _mod()
+    rc = m.main(["--dry-run-sign", "--venues", "arcus,lighter", "--symbol", "BTC", "--q-usd", "20"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "slippage_bps=50" in out and "ok" in out

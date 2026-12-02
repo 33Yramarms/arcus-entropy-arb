@@ -7,11 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from trader_core.lighter_rest import (LIGHTER_COLLATERAL_ASSET, find_order, map_order_status,
+from trader_core.lighter_rest import (LIGHTER_COLLATERAL_ASSET, find_order, is_dms_canceled_unfilled,
+                                      map_order_status,
                                       market_spec_for_symbol, mid_from_top, parse_balances, parse_next_nonce,
                                       parse_order_book_details, parse_order_book_top, parse_orders,
                                       parse_positions, parse_trades, trade_fee_scale_candidates)
-from trader_core.oms import OrderStatus
+from trader_core.oms import OrderStatus, VenueOrderState
 
 D = Decimal
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -146,3 +147,22 @@ def test_fee_scale_candidates_do_not_pick_a_scale() -> None:
     # 50 / 0.001 / 60000 * 10000 bps = 50 / 60 * 10000
     assert "taker_implied_bps" in rows[0]
     assert any(r["divisor"] == 1_000_000 for r in rows)
+
+
+def test_canceled_expired_stays_expired_but_dms_accepts_unfilled() -> None:
+    """General mapper keeps canceled-expired → EXPIRED; DMS acceptance is broader."""
+    assert map_order_status("canceled-expired", D(0)) is OrderStatus.EXPIRED
+    empty = VenueOrderState("c", OrderStatus.EXPIRED, D(0), (), None, "canceled-expired")
+    assert is_dms_canceled_unfilled(empty)
+    filled = VenueOrderState("c", OrderStatus.EXPIRED, D("0.1"), (), None, "canceled-expired")
+    assert not is_dms_canceled_unfilled(filled)
+    canceled = VenueOrderState("c", OrderStatus.CANCELED, D(0), (), None, "canceled")
+    assert is_dms_canceled_unfilled(canceled)
+    filled_c = VenueOrderState("c", OrderStatus.CANCELED, D("1"), (), None, "canceled")
+    assert not is_dms_canceled_unfilled(filled_c)
+    # EXPIRED with the official venue reason (case-insensitive) or an empty reason
+    # (mapper only produces EXPIRED from canceled-expired today).
+    assert is_dms_canceled_unfilled(VenueOrderState("c", OrderStatus.EXPIRED, D(0), (), None, "CANCELED-EXPIRED"))
+    assert is_dms_canceled_unfilled(VenueOrderState("c", OrderStatus.EXPIRED, D(0), (), None, ""))
+    open_ = VenueOrderState("c", OrderStatus.ACKED, D(0), (), None, "open")
+    assert not is_dms_canceled_unfilled(open_)

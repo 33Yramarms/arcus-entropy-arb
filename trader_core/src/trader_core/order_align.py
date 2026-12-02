@@ -8,10 +8,11 @@ from __future__ import annotations
 
 from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
 
-from trader_core.dec import ZERO, require_decimal
+from trader_core.dec import BPS, ONE, ZERO, require_decimal
 from trader_core.models import Side
 
 FAR_BUY_FRACTION = Decimal("0.95")
+IOC_PROTECT_BPS = 50
 
 
 def align_price(raw: Decimal, tick: Decimal, side: Side) -> Decimal:
@@ -40,6 +41,32 @@ def far_touch_price(mid: Decimal, tick: Decimal, side: Side, *,
     if mid <= ZERO:
         raise ValueError("mid must be positive")
     return align_price(mid * fraction, tick, side)
+
+
+def protective_ioc_price(touch: Decimal, tick: Decimal, side: Side, *,
+                         bps: int = IOC_PROTECT_BPS) -> Decimal:
+    """IOC worst-acceptable limit: ``touch * (1 +/- bps/10_000)``, then buy-ceil / sell-floor.
+
+    Taker rounding is the opposite of :func:`align_price` so the snapped price still
+    covers the touch (more likely to fill) without inventing a wider bound than one tick.
+    """
+    require_decimal("touch", touch)
+    require_decimal("tick", tick)
+    if touch <= ZERO or tick <= ZERO:
+        raise ValueError("touch and tick must be positive")
+    if not isinstance(bps, int) or isinstance(bps, bool) or bps < 0:
+        raise ValueError("bps must be a non-negative int")
+    if side is Side.BUY:
+        raw = touch * (ONE + Decimal(bps) / BPS)
+        snapped = (raw / tick).to_integral_value(rounding=ROUND_CEILING) * tick
+    elif side is Side.SELL:
+        raw = touch * (ONE - Decimal(bps) / BPS)
+        snapped = (raw / tick).to_integral_value(rounding=ROUND_DOWN) * tick
+    else:
+        raise ValueError(f"unsupported side {side!r}")
+    if snapped <= ZERO:
+        raise ValueError(f"aligned IOC price {snapped} is not positive (touch={touch} tick={tick})")
+    return snapped
 
 
 def align_qty(qty: Decimal, lot: Decimal, price: Decimal, *,
@@ -75,4 +102,5 @@ def align_qty(qty: Decimal, lot: Decimal, price: Decimal, *,
     return aligned
 
 
-__all__ = ["FAR_BUY_FRACTION", "align_price", "align_qty", "far_touch_price"]
+__all__ = ["FAR_BUY_FRACTION", "IOC_PROTECT_BPS", "align_price", "align_qty", "far_touch_price",
+           "protective_ioc_price"]

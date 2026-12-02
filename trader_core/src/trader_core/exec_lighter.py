@@ -607,6 +607,25 @@ class LighterExecution:
             await self._submit_signed(rec, self.dms_key_index)
             return DeadManAck(self.venue, deadline_ms, self.clock.now_ms())
 
+    async def query_account_trades(self, *, market_id: int | None = None, limit: int = 50) -> dict[str, Any]:
+        """GET official ``/api/v1/trades`` (auth required for master / sub accounts).
+
+        ``sort_by=timestamp`` is required by the official schema. Dry-run returns an empty list
+        and does not open a socket. On auth / network failure the caller may fall back to
+        ``accountInactiveOrders``.
+        """
+        if self.dry_run:
+            return {"code": 200, "trades": []}
+        params = {
+            "account_index": str(self.account_index),
+            "sort_by": "timestamp",
+            "sort_dir": "desc",
+            "limit": str(limit),
+        }
+        if market_id is not None:
+            params["market_id"] = str(market_id)
+        return await self._get("/api/v1/trades", params, headers={"Authorization": self._auth_token()})
+
     async def aclose(self) -> None:
         if self._session is not None:
             await self._session.close()

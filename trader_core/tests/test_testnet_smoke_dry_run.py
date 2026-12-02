@@ -133,3 +133,242 @@ def test_dry_run_sign_covers_hyperliquid(tmp_path: Path, capsys: pytest.CaptureF
     out = capsys.readouterr().out
     assert "ok" in out
     assert "hyperliquid:" in out and "far=" in out
+
+
+def test_dms_kill_open_then_canceled_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from decimal import Decimal
+    from trader_core.clock import FakeClock
+    from trader_core.exec_base import DeadManAck
+    from trader_core.models import VenueId
+    from trader_core.oms import OrderStatus, QueryResult, VenueOrderState
+    from conftest import T0
+
+    _isolate_env(monkeypatch, tmp_path)
+    m = _mod()
+    clock = FakeClock(T0)
+    D = Decimal
+
+    class Fake:
+        def __init__(self, venue: VenueId, window: int, *, auto_cancel: bool = True) -> None:
+            self.venue = venue
+            self.window = window
+            self.auto_cancel = auto_cancel
+            self.orders: dict = {}
+            self.canceled: list[str] = []
+            self.armed: int | None = None
+            self.disarmed = False
+
+        async def submit_order(self, order):
+            vs = VenueOrderState(order.client_order_id, OrderStatus.ACKED, D(0), (), None, "open")
+            self.orders[order.client_order_id] = vs
+
+        async def query_order(self, cid: str):
+            vs = self.orders.get(cid)
+            if (vs is not None and self.auto_cancel and self.armed is not None
+                    and clock.now_ms() >= self.armed and vs.status is OrderStatus.ACKED):
+                vs = VenueOrderState(cid, OrderStatus.CANCELED, D(0), (), None, "canceled")
+                self.orders[cid] = vs
+            return QueryResult(found=vs)
+
+        async def set_dead_man_switch(self, deadline_ms):
+            if deadline_ms is None:
+                self.disarmed = True
+                self.armed = None
+            else:
+                self.armed = deadline_ms
+                self.disarmed = False
+            return DeadManAck(self.venue, deadline_ms, clock.now_ms())
+
+        async def cancel_order(self, order):
+            self.canceled.append(order.client_order_id)
+
+        async def query_positions(self):
+            return ()
+
+        async def query_balances(self):
+            return ()
+
+    async def advance(ms: int) -> None:
+        clock.advance(ms)
+
+    arcus = Fake(VenueId.ARCUS, 60_000)
+    lighter = Fake(VenueId.LIGHTER, 360_000)
+    specs = {VenueId.ARCUS: {"tick": D("0.1"), "lot": D("0.0001"), "min_base": D(0), "min_quote": D(0)},
+             VenueId.LIGHTER: {"tick": D("0.1"), "lot": D("0.0001"), "min_base": D(0), "min_quote": D(0)}}
+    notes = asyncio.run(m.run_dms_kill(
+        {VenueId.ARCUS: arcus, VenueId.LIGHTER: lighter}, "BTC",
+        {VenueId.ARCUS: "BTC-USD", VenueId.LIGHTER: "BTC"},
+        D("20"), {VenueId.ARCUS: D("60000"), VenueId.LIGHTER: D("60000")},
+        specs, {VenueId.ARCUS: 60_000, VenueId.LIGHTER: 360_000}, clock,
+        dry=False, sleep_ms=advance,
+    ))
+    text = "\n".join(notes)
+    assert "CANCELED" in text and "filled_qty=0" in text
+    assert arcus.disarmed and lighter.disarmed
+    assert arcus.canceled == [] and lighter.canceled == []
+    assert clock.now_ms() == T0 + 365_000
+
+
+def test_dms_kill_still_open_fails_and_fallback_cancels(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from decimal import Decimal
+    from trader_core.clock import FakeClock
+    from trader_core.exec_base import DeadManAck
+    from trader_core.models import VenueId
+    from trader_core.oms import OrderStatus, QueryResult, VenueOrderState
+    from conftest import T0
+
+    _isolate_env(monkeypatch, tmp_path)
+    m = _mod()
+    clock = FakeClock(T0)
+    D = Decimal
+
+    class Fake:
+        def __init__(self) -> None:
+            self.venue = VenueId.ARCUS
+            self.orders: dict = {}
+            self.canceled: list[str] = []
+            self.disarmed = False
+            self.armed = None
+
+        async def submit_order(self, order):
+            self.orders[order.client_order_id] = VenueOrderState(
+                order.client_order_id, OrderStatus.ACKED, D(0), (), None, "open")
+
+        async def query_order(self, cid: str):
+            return QueryResult(found=self.orders.get(cid))
+
+        async def set_dead_man_switch(self, deadline_ms):
+            if deadline_ms is None:
+                self.disarmed = True
+                self.armed = None
+            else:
+                self.armed = deadline_ms
+            return DeadManAck(self.venue, deadline_ms, clock.now_ms())
+
+        async def cancel_order(self, order):
+            self.canceled.append(order.client_order_id)
+
+        async def query_positions(self):
+            return ()
+
+        async def query_balances(self):
+            return ()
+
+    async def advance(ms: int) -> None:
+        clock.advance(ms)
+
+    fake = Fake()
+    specs = {VenueId.ARCUS: {"tick": D("0.1"), "lot": D("0.0001"), "min_base": D(0), "min_quote": D(0)}}
+    with pytest.raises(m.SmokeCheckError, match="CANCELED"):
+        asyncio.run(m.run_dms_kill(
+            {VenueId.ARCUS: fake}, "BTC", {VenueId.ARCUS: "BTC-USD"},
+            D("20"), {VenueId.ARCUS: D("60000")}, specs, {VenueId.ARCUS: 60_000}, clock,
+            dry=False, sleep_ms=advance,
+        ))
+    assert fake.canceled and fake.disarmed
+
+
+def test_phase3_fill_then_flat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from decimal import Decimal
+    from trader_core.clock import FakeClock
+    from trader_core.exec_base import VenueBalance, VenuePosition
+    from trader_core.models import Side, VenueId
+    from trader_core.oms import OrderStatus, QueryResult, VenueOrderState
+    from conftest import T0
+
+    _isolate_env(monkeypatch, tmp_path)
+    m = _mod()
+    clock = FakeClock(T0)
+    D = Decimal
+
+    class Fake:
+        def __init__(self, venue: VenueId, native: str) -> None:
+            self.venue, self.native = venue, native
+            self.orders: dict = {}
+            self.pos = D(0)
+            self.flatten = 0
+
+        async def submit_order(self, order):
+            if order.request.reduce_only:
+                self.pos = D(0)
+            else:
+                self.pos = order.request.qty if order.request.side is Side.BUY else -order.request.qty
+            vs = VenueOrderState(order.client_order_id, OrderStatus.FILLED, order.request.qty, (), None, "filled")
+            self.orders[order.client_order_id] = vs
+
+        async def query_order(self, cid: str):
+            return QueryResult(found=self.orders.get(cid))
+
+        async def query_positions(self):
+            return (VenuePosition(self.venue, self.native, self.pos, D("60000") if self.pos else None),)
+
+        async def query_balances(self):
+            return (VenueBalance(self.venue, "USDC", D("500"), D("500")),)
+
+        async def query_account_trades(self, **kw):
+            return {"code": 200, "trades": []}
+
+    fakes = {VenueId.ARCUS: Fake(VenueId.ARCUS, "BTC-USD"),
+             VenueId.LIGHTER: Fake(VenueId.LIGHTER, "BTC")}
+    specs = {v: {"tick": D("0.1"), "lot": D("0.0001"), "min_base": D(0), "min_quote": D(0)} for v in fakes}
+    mids = {v: D("60000") for v in fakes}
+    natives = {VenueId.ARCUS: "BTC-USD", VenueId.LIGHTER: "BTC"}
+    notes = asyncio.run(m.run_phase3_roundtrip(
+        fakes, "BTC", natives, D("20"), mids, specs, {}, clock, dry=False,
+    ))
+    text = "\n".join(notes)
+    assert "both venues flat" in text
+    assert fakes[VenueId.ARCUS].pos == 0 and fakes[VenueId.LIGHTER].pos == 0
+
+
+def test_phase3_leftover_position_fails_and_flattens(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from decimal import Decimal
+    from trader_core.clock import FakeClock
+    from trader_core.exec_base import VenueBalance, VenuePosition
+    from trader_core.models import VenueId
+    from trader_core.oms import OrderStatus, QueryResult, VenueOrderState
+    from conftest import T0
+
+    _isolate_env(monkeypatch, tmp_path)
+    m = _mod()
+    clock = FakeClock(T0)
+    D = Decimal
+
+    class Fake:
+        def __init__(self) -> None:
+            self.venue = VenueId.ARCUS
+            self.native = "BTC-USD"
+            self.orders: dict = {}
+            self.pos = D(0)
+            self.flatten_cids: list[str] = []
+
+        async def submit_order(self, order):
+            if "flatten" in order.request.intent_id:
+                self.flatten_cids.append(order.client_order_id)
+                self.pos = D(0)
+            elif order.request.reduce_only:
+                self.pos = D("0.0001")  # leftover
+            else:
+                self.pos = order.request.qty
+            vs = VenueOrderState(order.client_order_id, OrderStatus.FILLED, order.request.qty, (), None, "filled")
+            self.orders[order.client_order_id] = vs
+
+        async def query_order(self, cid: str):
+            return QueryResult(found=self.orders.get(cid))
+
+        async def query_positions(self):
+            return (VenuePosition(self.venue, self.native, self.pos, D("60000") if self.pos else None),)
+
+        async def query_balances(self):
+            return (VenueBalance(self.venue, "USDG", D("500"), D("500")),)
+
+    fake = Fake()
+    specs = {VenueId.ARCUS: {"tick": D("0.1"), "lot": D("0.0001"), "min_base": D(0), "min_quote": D(0)}}
+    with pytest.raises(m.SmokeCheckError, match="is not 0"):
+        asyncio.run(m.run_phase3_roundtrip(
+            {VenueId.ARCUS: fake}, "BTC", {VenueId.ARCUS: "BTC-USD"},
+            D("20"), {VenueId.ARCUS: D("60000")}, specs, {}, clock, dry=False,
+        ))
+    assert fake.flatten_cids, "safety flatten must be attempted"

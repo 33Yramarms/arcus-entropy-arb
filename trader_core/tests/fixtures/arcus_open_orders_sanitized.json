@@ -1,0 +1,43 @@
+{
+  "orders": [
+    {
+      "orderId": "ord-open-newer",
+      "clientId": "tc-open-1",
+      "address": "0x0000000000000000000000000000000000000001",
+      "accountIndex": 0,
+      "marketId": 1,
+      "marketDisplayName": "BTC-USD",
+      "side": "BUY",
+      "type": "LIMIT",
+      "status": "OPEN",
+      "price": "57000.0",
+      "originalSize": "0.001",
+      "filledSize": "0",
+      "remainingSize": "0.001",
+      "updatedAt": 1764633600002000,
+      "createdAt": 1764633600002000,
+      "sequenceNumber": 120,
+      "timeInForce": "GTC"
+    },
+    {
+      "orderId": "ord-open-older",
+      "clientId": "tc-other",
+      "address": "0x0000000000000000000000000000000000000001",
+      "accountIndex": 0,
+      "marketId": 1,
+      "marketDisplayName": "BTC-USD",
+      "side": "BUY",
+      "type": "LIMIT",
+      "status": "OPEN",
+      "price": "57000.0",
+      "originalSize": "0.001",
+      "filledSize": "0",
+      "remainingSize": "0.001",
+      "updatedAt": 1764633600001000,
+      "createdAt": 1764633600001000,
+      "sequenceNumber": 110,
+      "timeInForce": "GTC"
+    }
+  ],
+  "total": 2
+}

@@ -372,3 +372,147 @@ def test_phase3_leftover_position_fails_and_flattens(
             D("20"), {VenueId.ARCUS: D("60000")}, specs, {}, clock, dry=False,
         ))
     assert fake.flatten_cids, "safety flatten must be attempted"
+
+
+def test_smoke_intent_and_lighter_index_are_unique_per_run() -> None:
+    from trader_core.models import VenueId
+    from trader_core.oms import LIGHTER_MAX_CLIENT_ORDER_INDEX
+
+    m = _mod()
+    m._SMOKE_COI_SEQ["n"] = 0
+    run_id = "1764633600123"
+    a = m.smoke_intent("dms-kill", VenueId.ARCUS, run_id)
+    b = m.smoke_intent("p3-open", VenueId.LIGHTER, run_id)
+    assert a == "dms-kill-arcus-1764633600123"
+    assert b == "p3-open-lighter-1764633600123"
+    assert a != "dms-kill-arcus"
+    idx1 = m.next_smoke_lighter_index(1_800_000_000_000)
+    idx2 = m.next_smoke_lighter_index(1_800_000_000_000)
+    assert idx1 == 1_800_000_000_000 * 100 + 1
+    assert idx2 == 1_800_000_000_000 * 100 + 2
+    assert idx1 != idx2
+    assert 1 <= idx1 <= LIGHTER_MAX_CLIENT_ORDER_INDEX
+    assert 1 <= idx2 <= LIGHTER_MAX_CLIENT_ORDER_INDEX
+    order = m.build_dummy_order(VenueId.LIGHTER, "BTC", "BTC", __import__("decimal").Decimal("0.001"),
+                                __import__("decimal").Decimal("60000"), 1_800_000_000_000,
+                                intent_id=m.smoke_intent("dms-kill", VenueId.LIGHTER, run_id))
+    assert order.client_order_index == 1_800_000_000_000 * 100 + 3
+    assert 1 <= order.client_order_index <= LIGHTER_MAX_CLIENT_ORDER_INDEX
+
+
+def test_bind_smoke_lighter_index_advances_oms_cursor() -> None:
+    from trader_core.clock import FakeClock
+    from trader_core.models import Side, VenueId
+    from trader_core.oms import CURSOR_LIGHTER_COI, TimeInForce
+    from conftest import T0
+    from decimal import Decimal as D
+
+    m = _mod()
+    clock = FakeClock(T0)
+    oms = m.make_smoke_oms(clock)
+    order = m.build_dummy_order(VenueId.LIGHTER, "BTC", "BTC", D("0.001"), D("60000"), T0,
+                                tif=TimeInForce.IOC, side=Side.BUY, intent_id="p3-open-lighter-1")
+    snap = m.oms_register_and_submit(oms, order.request, T0, lighter_index=order.client_order_index)
+    assert snap.client_order_index == order.client_order_index
+    assert oms.coi.last == order.client_order_index
+    stored = oms.store.load()
+    assert stored.cursors[CURSOR_LIGHTER_COI] == order.client_order_index
+    # next reserve must be strictly above the smoke index
+    assert oms.coi.peek_next() == order.client_order_index + 1
+
+
+def test_poll_order_until_injectable_sleep_zero_real_wait() -> None:
+    import time
+    from decimal import Decimal as D
+    from trader_core.oms import OrderStatus, QueryResult, VenueOrderState
+
+    m = _mod()
+    sleeps: list[int] = []
+    hits = {"n": 0}
+
+    class Fake:
+        async def query_order(self, cid: str):
+            hits["n"] += 1
+            if hits["n"] < 3:
+                return QueryResult(found=None)
+            return QueryResult(found=VenueOrderState(cid, OrderStatus.ACKED, D(0), (), None, "open"))
+
+    async def no_sleep(ms: int) -> None:
+        sleeps.append(ms)
+        return None
+
+    started = time.monotonic()
+    vs = asyncio.run(m._poll_order_until(
+        Fake(), "cid-1", lambda st: st is not None and m.is_open_venue_status(st.status),
+        interval_ms=500, timeout_ms=8000, sleep_ms=no_sleep,
+    ))
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5
+    assert sleeps == [500, 500]
+    assert vs is not None and vs.status is OrderStatus.ACKED
+
+
+def test_dms_kill_polls_then_fallback_cancels_when_query_none(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from decimal import Decimal
+    from trader_core.clock import FakeClock
+    from trader_core.exec_base import BusinessRejectError, DeadManAck
+    from trader_core.models import VenueId
+    from trader_core.oms import QueryResult
+    from conftest import T0
+
+    _isolate_env(monkeypatch, tmp_path)
+    m = _mod()
+    clock = FakeClock(T0)
+    D = Decimal
+
+    class Fake:
+        def __init__(self) -> None:
+            self.venue = VenueId.ARCUS
+            self.canceled: list[str] = []
+            self.disarmed = False
+            self.queries = 0
+
+        async def submit_order(self, order):
+            self.last = order
+
+        async def query_order(self, cid: str):
+            self.queries += 1
+            return QueryResult(found=None)
+
+        async def set_dead_man_switch(self, deadline_ms):
+            if deadline_ms is None:
+                self.disarmed = True
+            return DeadManAck(self.venue, deadline_ms, clock.now_ms())
+
+        async def cancel_order(self, order):
+            self.canceled.append(order.client_order_id)
+            raise BusinessRejectError(self.venue, "order not found")
+
+    async def no_sleep(ms: int) -> None:
+        clock.advance(ms)
+
+    fake = Fake()
+    specs = {VenueId.ARCUS: {"tick": D("0.1"), "lot": D("0.0001"), "min_base": D(0), "min_quote": D(0)}}
+    with pytest.raises(m.SmokeCheckError, match="OPEN/active"):
+        asyncio.run(m.run_dms_kill(
+            {VenueId.ARCUS: fake}, "BTC", {VenueId.ARCUS: "BTC-USD"},
+            D("20"), {VenueId.ARCUS: D("60000")}, specs, {VenueId.ARCUS: 60_000}, clock,
+            dry=False, sleep_ms=no_sleep,
+        ))
+    # submit succeeded, query always None, finally still attempted cancel and ignored not-found
+    assert fake.canceled
+    assert fake.disarmed
+    assert fake.queries >= 1
+
+
+def test_is_cancel_already_gone_uses_business_reject_taxonomy() -> None:
+    from trader_core.exec_base import BusinessRejectError, RateLimitError, RetryableNetworkError
+    from trader_core.models import VenueId
+
+    m = _mod()
+    assert m._is_cancel_already_gone(BusinessRejectError(VenueId.ARCUS, "order not found"))
+    assert m._is_cancel_already_gone(BusinessRejectError(VenueId.LIGHTER, "already canceled"))
+    assert not m._is_cancel_already_gone(RetryableNetworkError(VenueId.ARCUS, "timeout"))
+    assert not m._is_cancel_already_gone(RateLimitError(VenueId.ARCUS, "slow down", http_status=429))
+    assert not m._is_cancel_already_gone(BusinessRejectError(VenueId.ARCUS, "insufficient margin"))

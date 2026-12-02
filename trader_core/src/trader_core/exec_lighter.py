@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+from dataclasses import replace
 from decimal import Decimal
 from http.client import HTTPConnection
 from typing import Any, Mapping, Protocol, runtime_checkable
@@ -65,6 +66,9 @@ TX_L2_CANCEL_ALL_ORDERS = 16
 # Official lighter-go NilMarketIndex (int64): all-markets sentinel. 255 is never a real
 # market id; RH BTC market_id 4096 is a regular market. Scheduled cancel-all must use 255.
 LIGHTER_CANCEL_ALL_MARKET_INDEX = 255
+# Official accountActiveOrders / accountInactiveOrders default market_id (int16 255) =
+# "all markets" (same numeric value as NilMarketIndex; not a real RH market such as BTC 4096).
+LIGHTER_ALL_MARKETS_MARKET_ID = 255
 # Official nonce-class sendTx codes (data-structures-constants-and-errors.md). 20001 is
 # AppErrInvalidParam (not a nonce error).
 LIGHTER_NONCE_ERROR_CODES = frozenset({21101, 21104, 21105})
@@ -307,6 +311,10 @@ class LighterExecution:
         self._nonce_locks: dict[int, asyncio.Lock] = {self.api_key_index: asyncio.Lock()}
         if self.dms_key_index not in self._nonce_locks:
             self._nonce_locks[self.dms_key_index] = asyncio.Lock()
+        # OMS client_order_id (and the decimal-int form of the index) → (client_order_index, market_id).
+        # Registered in sign_create / submit_order so query_order can match the venue integer,
+        # not the OMS `lt…` hash, and can pass the official optional market_id.
+        self._client_order_map: dict[str, tuple[int, int]] = {}
 
     def __repr__(self) -> str:
         return f"LighterExecution(dry_run={self.dry_run}, chain_id={self.chain_id}, rest={self.rest_url!r})"
@@ -316,6 +324,53 @@ class LighterExecution:
         if listing is None or listing.market_id is None:
             raise BusinessRejectError(self.venue, f"no Lighter market_id for {order.request.canonical_symbol}")
         return listing.market_id
+
+    def _registered_market_ids(self) -> list[int]:
+        ids: list[int] = []
+        seen: set[int] = set()
+        for sym in self.registry.symbols():
+            listing = self.registry.listing(self.venue, sym)
+            mid = None if listing is None else listing.market_id
+            if mid is None or mid in seen:
+                continue
+            seen.add(mid)
+            ids.append(mid)
+        return ids
+
+    def _register_client_order(self, order: OrderSnapshot) -> None:
+        if order.client_order_index is None:
+            return
+        mid = self._market(order)
+        pair = (int(order.client_order_index), int(mid))
+        self._client_order_map[order.client_order_id] = pair
+        self._client_order_map[str(order.client_order_index)] = pair
+
+    def _query_match_key(self, client_order_id: str) -> tuple[str, list[int]]:
+        """Return (venue match key, market_id candidates) for a query_order argument.
+
+        Accepts the OMS ``lt…`` id or a decimal-int string of ``client_order_index``.
+        The match key is ``str(client_order_index)`` when mapped so ``find_order`` can
+        hit official ``Order.client_order_index`` (int64) and ``Order.client_order_id``
+        (string). Market ids: the mapped market when known; otherwise official default
+        255 (all markets) then each registered market.
+        """
+        mapped = self._client_order_map.get(client_order_id)
+        if mapped is None:
+            try:
+                if client_order_id.isdecimal():
+                    mapped = self._client_order_map.get(str(int(client_order_id)))
+            except (TypeError, ValueError):
+                mapped = None
+        if mapped is not None:
+            return str(mapped[0]), [mapped[1]]
+        match_key = client_order_id
+        if client_order_id.isdecimal():
+            match_key = str(int(client_order_id))
+        markets = [LIGHTER_ALL_MARKETS_MARKET_ID]
+        for mid in self._registered_market_ids():
+            if mid not in markets:
+                markets.append(mid)
+        return match_key, markets
 
     def _ints(self, order: OrderSnapshot) -> tuple[int, int]:
         listing = self.registry.listing(self.venue, order.request.canonical_symbol)
@@ -367,6 +422,7 @@ class LighterExecution:
         )
         rec = {"txType": TX_L2_CREATE_ORDER, "txInfo": tx_info, "nonce": nonce, "client_order_index": coi}
         self.signed.append({k: rec[k] for k in rec if k != "txInfo"})
+        self._register_client_order(order)
         return rec
 
     def sign_cancel(self, order: OrderSnapshot) -> dict[str, Any]:
@@ -541,6 +597,7 @@ class LighterExecution:
                 # Frozen OMS snapshot: stamp the venue nonce in place so the same object can be persisted.
                 object.__setattr__(order, "nonce", n)
             rec = self.sign_create(order)
+            self._register_client_order(order)
             await self._submit_signed(rec, self.api_key_index)
 
     async def cancel_order(self, order: OrderSnapshot) -> None:
@@ -551,6 +608,20 @@ class LighterExecution:
                 object.__setattr__(order, "cancel_nonce", n)
             rec = self.sign_cancel(order)
             await self._submit_signed(rec, self.api_key_index)
+
+    def _order_list_params(self, market_id: int, *, inactive: bool) -> dict[str, str]:
+        params = {
+            "account_index": str(self.account_index),
+            "market_id": str(market_id),
+        }
+        if inactive:
+            params["limit"] = str(INACTIVE_ORDERS_LIMIT)
+        return params
+
+    def _stamp_caller_id(self, found: VenueOrderState | None, client_order_id: str) -> VenueOrderState | None:
+        if found is None or found.client_order_id == client_order_id:
+            return found
+        return replace(found, client_order_id=client_order_id)
 
     async def query_order(self, client_order_id: str) -> QueryResult:
         if self.dry_run:
@@ -564,18 +635,22 @@ class LighterExecution:
         except ExecutionError:
             nxt_i = None
         auth = {"Authorization": self._auth_token()}
+        match_key, markets = self._query_match_key(client_order_id)
         found: VenueOrderState | None = None
-        active = await self._get("/api/v1/accountActiveOrders", {
-            "account_index": str(self.account_index),
-        }, headers=auth)
-        found = find_order(active, client_order_id)
+        for mid in markets:
+            active = await self._get("/api/v1/accountActiveOrders",
+                                     self._order_list_params(mid, inactive=False), headers=auth)
+            found = find_order(active, match_key)
+            if found is not None:
+                break
         if found is None:
-            inactive = await self._get("/api/v1/accountInactiveOrders", {
-                "account_index": str(self.account_index),
-                "limit": str(INACTIVE_ORDERS_LIMIT),
-            }, headers=auth)
-            found = find_order(inactive, client_order_id)
-        return QueryResult(found=found, next_nonce=nxt_i)
+            for mid in markets:
+                inactive = await self._get("/api/v1/accountInactiveOrders",
+                                           self._order_list_params(mid, inactive=True), headers=auth)
+                found = find_order(inactive, match_key)
+                if found is not None:
+                    break
+        return QueryResult(found=self._stamp_caller_id(found, client_order_id), next_nonce=nxt_i)
 
     async def poll_events(self, now_ms: int) -> list[ExchangeEvent]:
         ev, self._events = self._events, []

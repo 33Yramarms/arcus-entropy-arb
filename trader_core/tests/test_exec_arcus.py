@@ -83,3 +83,136 @@ def test_dry_run_network_methods_do_not_connect() -> None:
     with pytest.raises(RuntimeError, match="dry-run"):
         asyncio.run(ad._request("GET", "/v1/account"))
     assert ad._session is None
+
+
+def test_query_order_open_from_open_orders_and_terminal_from_history() -> None:
+    """OPEN is served by /v1/openOrders; CANCELED / FILLED fall back to /v1/orders."""
+    import asyncio
+    import json
+    from pathlib import Path
+
+    fixtures = Path(__file__).resolve().parent / "fixtures"
+    open_body = json.loads((fixtures / "arcus_open_orders_sanitized.json").read_text())
+    hist_body = json.loads((fixtures / "arcus_orders_history_sanitized.json").read_text())
+    ad = _exec(dry=True)
+    ad.dry_run = False
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_request(method: str, path: str, *, body=None, headers=None, params=None):
+        calls.append((path, dict(params or {})))
+        assert method == "GET"
+        assert "address" in (params or {})
+        assert "clientId" not in (params or {})  # official API has no clientId filter
+        if path == "/v1/openOrders":
+            return open_body
+        if path == "/v1/orders":
+            return hist_body
+        raise AssertionError(path)
+
+    ad._request = fake_request  # type: ignore[method-assign]
+
+    open_r = asyncio.run(ad.query_order("tc-open-1"))
+    assert open_r.found is not None
+    assert open_r.found.status is OrderStatus.ACKED
+    assert open_r.found.filled_qty == D("0")
+    assert open_r.found.exchange_order_id == "ord-open-newer"
+    assert calls[0][0] == "/v1/openOrders"
+    assert all(c[0] != "/v1/orders" for c in calls)  # no fallback when open matches
+
+    calls.clear()
+    canceled = asyncio.run(ad.query_order("tc-canceled-1"))
+    assert canceled.found is not None
+    assert canceled.found.status is OrderStatus.CANCELED
+    assert canceled.found.filled_qty == D("0")
+    assert canceled.found.client_order_id == "tc-canceled-1"
+    assert [c[0] for c in calls] == ["/v1/openOrders", "/v1/orders"]
+
+    filled = asyncio.run(ad.query_order("tc-filled-1"))
+    assert filled.found is not None
+    assert filled.found.status is OrderStatus.FILLED
+    assert filled.found.filled_qty == D("0.001")
+
+
+def test_query_order_duplicate_client_id_picks_latest_sequence() -> None:
+    import asyncio
+    import json
+    from pathlib import Path
+
+    hist_body = json.loads((Path(__file__).resolve().parent / "fixtures"
+                            / "arcus_orders_history_sanitized.json").read_text())
+    ad = _exec(dry=True)
+    ad.dry_run = False
+
+    async def fake_request(method: str, path: str, *, body=None, headers=None, params=None):
+        if path == "/v1/openOrders":
+            return {"orders": [], "total": 0}
+        if path == "/v1/orders":
+            return hist_body
+        raise AssertionError(path)
+
+    ad._request = fake_request  # type: ignore[method-assign]
+    r = asyncio.run(ad.query_order("tc-dup-1"))
+    assert r.found is not None
+    assert r.found.exchange_order_id == "ord-dup-latest"
+    assert r.found.status is OrderStatus.CANCELED
+
+
+def test_query_order_not_found_returns_none() -> None:
+    import asyncio
+    ad = _exec(dry=True)
+    ad.dry_run = False
+
+    async def fake_request(method: str, path: str, *, body=None, headers=None, params=None):
+        return {"orders": [], "total": 0}
+
+    ad._request = fake_request  # type: ignore[method-assign]
+    r = asyncio.run(ad.query_order("tc-missing"))
+    assert r.found is None
+
+
+def test_query_order_pages_history_until_match() -> None:
+    import asyncio
+    ad = _exec(dry=True)
+    ad.dry_run = False
+    pages: list[dict] = []
+    from trader_core.exec_arcus import ARCUS_ORDERS_PAGE_LIMIT
+
+    page0 = {
+        "orders": [{
+            "orderId": f"ord-page0-{i}", "clientId": f"other-{i}", "status": "CANCELED",
+            "price": "1", "originalSize": "1", "filledSize": "0", "remainingSize": "1",
+            "marketId": 1, "marketDisplayName": "BTC-USD", "side": "BUY",
+            "updatedAt": 1764633600000000 - i, "createdAt": 1764633600000000 - i,
+            "sequenceNumber": 1000 - i,
+        } for i in range(ARCUS_ORDERS_PAGE_LIMIT)],
+        "total": ARCUS_ORDERS_PAGE_LIMIT,
+    }
+    page1 = {
+        "orders": [{
+            "orderId": "ord-match", "clientId": "tc-paged", "status": "FILLED",
+            "price": "1", "originalSize": "0.002", "filledSize": "0.002", "remainingSize": "0",
+            "marketId": 1, "marketDisplayName": "BTC-USD", "side": "BUY",
+            "updatedAt": 1764633500000000, "createdAt": 1764633500000000,
+            "sequenceNumber": 50,
+        }],
+        "total": 1,
+    }
+
+    async def fake_request(method: str, path: str, *, body=None, headers=None, params=None):
+        params = dict(params or {})
+        if path == "/v1/openOrders":
+            return {"orders": [], "total": 0}
+        if path == "/v1/orders":
+            pages.append(params)
+            if "to" not in params:
+                return page0
+            return page1
+        raise AssertionError(path)
+
+    ad._request = fake_request  # type: ignore[method-assign]
+    r = asyncio.run(ad.query_order("tc-paged"))
+    assert r.found is not None and r.found.status is OrderStatus.FILLED
+    assert r.found.filled_qty == D("0.002")
+    assert len(pages) == 2
+    assert "to" in pages[1]
+    assert int(pages[1]["to"]) == 1764633600000000 - (ARCUS_ORDERS_PAGE_LIMIT - 1)

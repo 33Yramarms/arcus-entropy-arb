@@ -470,19 +470,25 @@ def fetch_public_json(url: str, *, guard: EnvironmentGuard, timeout_s: int = 10)
     return dec_loads(raw) if raw else {}
 
 
-def parse_bbo_mid(body: Mapping[str, Any]) -> Decimal:
-    """Book mid from official GET /v1/bbo/{market}: (bestBid.price + bestAsk.price) / 2."""
+def parse_bbo_top(body: Mapping[str, Any]) -> tuple[Decimal, Decimal]:
+    """Best bid/ask from official GET /v1/bbo/{market}: ``(bestBid.price, bestAsk.price)``."""
     bid_row, ask_row = body.get("bestBid"), body.get("bestAsk")
     if not isinstance(bid_row, Mapping) or not isinstance(ask_row, Mapping):
         raise ExecutionError(VenueId.ARCUS, "official BBO is missing bestBid or bestAsk")
     bid, ask = Decimal(str(bid_row["price"])), Decimal(str(ask_row["price"]))
     if bid <= ZERO or ask <= ZERO:
         raise ExecutionError(VenueId.ARCUS, "official BBO has a non-positive bid or ask")
+    return bid, ask
+
+
+def parse_bbo_mid(body: Mapping[str, Any]) -> Decimal:
+    """Book mid from official GET /v1/bbo/{market}: (bestBid.price + bestAsk.price) / 2."""
+    bid, ask = parse_bbo_top(body)
     return (bid + ask) / 2
 
 
-def parse_book_mid_from_levels(contents: Mapping[str, Any]) -> Decimal:
-    """Book mid from official L2 / WS baseline contents: bids/asks as [price, size] strings."""
+def parse_book_top_from_levels(contents: Mapping[str, Any]) -> tuple[Decimal, Decimal]:
+    """Best bid/ask from official L2 / WS baseline contents: bids/asks as [price, size] strings."""
     bids, asks = contents.get("bids") or [], contents.get("asks") or []
     if not bids or not asks:
         raise ExecutionError(VenueId.ARCUS, "baseline book is missing bids or asks")
@@ -490,6 +496,12 @@ def parse_book_mid_from_levels(contents: Mapping[str, Any]) -> Decimal:
     ask = Decimal(str(asks[0][0]))
     if bid <= ZERO or ask <= ZERO:
         raise ExecutionError(VenueId.ARCUS, "baseline book has a non-positive bid or ask")
+    return bid, ask
+
+
+def parse_book_mid_from_levels(contents: Mapping[str, Any]) -> Decimal:
+    """Book mid from official L2 / WS baseline contents: bids/asks as [price, size] strings."""
+    bid, ask = parse_book_top_from_levels(contents)
     return (bid + ask) / 2
 
 
@@ -502,24 +514,35 @@ def fetch_markets(guard: EnvironmentGuard, rest_url: str = TESTNET_REST,
     return fetch_public_json(url, guard=guard, timeout_s=timeout_s)
 
 
+def fetch_bbo(guard: EnvironmentGuard, rest_url: str = TESTNET_REST,
+              market: str = "BTC-USD", timeout_s: int = 10) -> tuple[Decimal, tuple[Decimal, Decimal]]:
+    """Official public BBO: mid and ``(best_bid, best_ask)`` from GET /v1/bbo/{market}."""
+    body = fetch_public_json(rest_url.rstrip("/") + "/v1/bbo/" + market, guard=guard, timeout_s=timeout_s)
+    top = parse_bbo_top(body)
+    return (top[0] + top[1]) / 2, top
+
+
 def fetch_bbo_mid(guard: EnvironmentGuard, rest_url: str = TESTNET_REST,
                   market: str = "BTC-USD", timeout_s: int = 10) -> Decimal:
     """Official documented public mid: GET /v1/bbo/{market} on the testnet host."""
-    url = rest_url.rstrip("/") + "/v1/bbo/" + market
-    return parse_bbo_mid(fetch_public_json(url, guard=guard, timeout_s=timeout_s))
+    mid, _top = fetch_bbo(guard, rest_url, market, timeout_s=timeout_s)
+    return mid
 
 
-def fetch_ws_baseline_mid(guard: EnvironmentGuard, ws_url: str = TESTNET_WS,
-                          market: str = "BTC-USD", *, n_levels: int = 5,
-                          timeout_s: int = 10) -> Decimal:
-    """First ``subscribed`` baseline on the official public testnet WS (no auth)."""
+def fetch_ws_baseline(guard: EnvironmentGuard, ws_url: str = TESTNET_WS,
+                      market: str = "BTC-USD", *, n_levels: int = 5,
+                      timeout_s: int = 10) -> tuple[Decimal, tuple[Decimal, Decimal]]:
+    """First ``subscribed`` baseline on the official public testnet WS (no auth).
+
+    Returns ``(mid, (best_bid, best_ask))`` from the snapshot levels.
+    """
     import asyncio
     import websockets
 
     guard.check_endpoint(VenueId.ARCUS, ws_url)
     sub = {"type": "subscribe", "channel": "l2OrderbookUpdates", "id": market, "nLevels": n_levels}
 
-    async def _once() -> Decimal:
+    async def _once() -> tuple[Decimal, tuple[Decimal, Decimal]]:
         async with websockets.connect(ws_url, open_timeout=timeout_s, close_timeout=5) as ws:
             await ws.send(json.dumps(sub, separators=(",", ":"), ensure_ascii=True))
             for _ in range(8):
@@ -531,7 +554,8 @@ def fetch_ws_baseline_mid(guard: EnvironmentGuard, ws_url: str = TESTNET_WS,
                     continue
                 typ, ch = frame.get("type"), frame.get("channel")
                 if typ == "subscribed" and ch in ("l2OrderbookUpdates", "l2Orderbook"):
-                    return parse_book_mid_from_levels(frame.get("contents") or {})
+                    top = parse_book_top_from_levels(frame.get("contents") or {})
+                    return (top[0] + top[1]) / 2, top
                 if typ == "error":
                     raise ExecutionError(VenueId.ARCUS, f"public WS error: {frame}")
         raise ExecutionError(VenueId.ARCUS, "no baseline orderbook frame on the official public WS")
@@ -539,6 +563,15 @@ def fetch_ws_baseline_mid(guard: EnvironmentGuard, ws_url: str = TESTNET_WS,
     return asyncio.run(_once())
 
 
+def fetch_ws_baseline_mid(guard: EnvironmentGuard, ws_url: str = TESTNET_WS,
+                          market: str = "BTC-USD", *, n_levels: int = 5,
+                          timeout_s: int = 10) -> Decimal:
+    """First ``subscribed`` baseline mid on the official public testnet WS (no auth)."""
+    mid, _top = fetch_ws_baseline(guard, ws_url, market, n_levels=n_levels, timeout_s=timeout_s)
+    return mid
+
+
 __all__ = ["TESTNET_REST", "TESTNET_WS", "ArcusExecution", "arcus_scheme1_bytes", "arcus_scheme2_bytes",
-           "fetch_bbo_mid", "fetch_markets", "fetch_public_json", "fetch_ws_baseline_mid",
-           "parse_bbo_mid", "parse_book_mid_from_levels"]
+           "fetch_bbo", "fetch_bbo_mid", "fetch_markets", "fetch_public_json", "fetch_ws_baseline",
+           "fetch_ws_baseline_mid", "parse_bbo_mid", "parse_bbo_top", "parse_book_mid_from_levels",
+           "parse_book_top_from_levels"]

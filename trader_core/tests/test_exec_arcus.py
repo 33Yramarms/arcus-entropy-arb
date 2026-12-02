@@ -8,7 +8,9 @@ from nacl.signing import SigningKey, VerifyKey
 
 from conftest import T0, make_registry
 from trader_core.clock import FakeClock
-from trader_core.exec_arcus import ArcusExecution, arcus_scheme1_bytes, arcus_scheme2_bytes
+from trader_core.exec_arcus import (ArcusExecution, arcus_scheme1_bytes, arcus_scheme2_bytes,
+                                    parse_bbo_mid, parse_bbo_top, parse_book_mid_from_levels,
+                                    parse_book_top_from_levels)
 from trader_core.exec_base import EnvironmentGuard, EnvironmentViolation
 from trader_core.models import Side, VenueId
 from trader_core.oms import LegRole, OrderRequest, OrderSnapshot, OrderStatus, OrderType, TimeInForce, make_client_order_id
@@ -216,3 +218,15 @@ def test_query_order_pages_history_until_match() -> None:
     assert len(pages) == 2
     assert "to" in pages[1]
     assert int(pages[1]["to"]) == 1764633600000000 - (ARCUS_ORDERS_PAGE_LIMIT - 1)
+
+
+
+def test_parse_bbo_and_book_levels_expose_tops_and_mid() -> None:
+    bbo = {"bestBid": {"price": "59990.1", "size": "1"}, "bestAsk": {"price": "60010.2", "size": "2"}}
+    bid, ask = parse_bbo_top(bbo)
+    assert bid == D("59990.1") and ask == D("60010.2")
+    assert parse_bbo_mid(bbo) == (bid + ask) / 2
+    contents = {"bids": [["59991.0", "0.5"]], "asks": [["60009.0", "0.4"]]}
+    top = parse_book_top_from_levels(contents)
+    assert top == (D("59991.0"), D("60009.0"))
+    assert parse_book_mid_from_levels(contents) == D("60000.0")

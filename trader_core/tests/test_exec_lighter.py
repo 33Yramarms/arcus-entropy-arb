@@ -10,8 +10,8 @@ from conftest import T0, make_registry
 from trader_core.clock import FakeClock
 from trader_core.exec_base import EnvironmentGuard, EnvironmentViolation
 from trader_core.exec_lighter import (TESTNET_CHAIN_ID, TX_L2_CANCEL_ALL_ORDERS, TX_L2_CREATE_ORDER,
-                                      LighterExecution, OfficialLighterSigner, OfficialSignerNotAvailable,
-                                      RecordingSigner)
+                                      ORDER_TYPE_LIMIT, ORDER_TYPE_MARKET, LighterExecution,
+                                      OfficialLighterSigner, OfficialSignerNotAvailable, RecordingSigner)
 from trader_core.models import Side, VenueId
 from trader_core.oms import (LIGHTER_MAX_NONCE, LegRole, OrderRequest, OrderSnapshot, OrderStatus,
                              OrderType, TimeInForce, make_client_order_id)
@@ -53,6 +53,8 @@ def test_create_order_wires_oms_nonce_and_client_order_index() -> None:
     assert args["nonce"] == 7 and args["client_order_index"] == 42
     assert args["api_key_index"] == 4 and args["account_index"] == 3
     assert args["is_ask"] == 1 and args["time_in_force"] == 0   # IOC
+    assert args["order_type"] == ORDER_TYPE_MARKET == 1
+    assert args["order_expiry"] == 0 and args["trigger_price"] == 0
 
 
 def test_client_order_index_cap_and_missing_nonce_refused() -> None:
@@ -474,10 +476,17 @@ def test_sign_create_guards_official_order_expiry_window() -> None:
     ad.sign_create(_order(coi=2, tif=TimeInForce.POST_ONLY, expiry_ms=T0 + 300_000))
     ad.sign_create(_order(coi=3, tif=TimeInForce.POST_ONLY, expiry_ms=T0 + 30 * day))
     ad.sign_create(_order(coi=4, tif=TimeInForce.IOC, expiry_ms=0))
-    assert rec.calls[-1][1]["order_expiry"] == 0
+    ioc = rec.calls[-1][1]
+    assert ioc["order_expiry"] == 0 and ioc["trigger_price"] == 0
+    assert ioc["order_type"] == ORDER_TYPE_MARKET and ioc["time_in_force"] == 0
     # IOC is forced to NilOrderExpiry even if the request carries a 40-day stamp
     ad.sign_create(_order(coi=5, tif=TimeInForce.IOC, expiry_ms=T0 + 40 * day))
     assert rec.calls[-1][1]["order_expiry"] == 0
+    assert rec.calls[-1][1]["order_type"] == ORDER_TYPE_MARKET
+    # Non-IOC stays LimitOrder with the official GTT/post-only expiry window
+    po = [c[1] for c in rec.calls if c[0] == "sign_create_order" and c[1]["client_order_index"] == 3][-1]
+    assert po["order_type"] == ORDER_TYPE_LIMIT == 0
+    assert po["time_in_force"] == 2  # POST_ONLY
 
 
 def test_single_key_mode_shares_lock_and_strictly_increasing_nonces() -> None:

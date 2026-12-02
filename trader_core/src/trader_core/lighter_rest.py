@@ -54,7 +54,12 @@ def _int(value: Any, name: str) -> int:
 
 
 def map_order_status(status: str, filled_qty: Decimal) -> OrderStatus:
-    """Map an official ``Order.status`` string onto the OMS ``OrderStatus``."""
+    """Map an official ``Order.status`` string onto the OMS ``OrderStatus``.
+
+    ``canceled-expired`` stays ``EXPIRED`` (official expiry spelling; GTT book
+    expiry). Lighter DMS (TxType 16) has been observed to use the same venue
+    status — see :func:`is_dms_canceled_unfilled`.
+    """
     st = str(status).strip().lower()
     if st in _FILLED_STATUSES:
         return OrderStatus.FILLED
@@ -65,6 +70,31 @@ def map_order_status(status: str, filled_qty: Decimal) -> OrderStatus:
     if st in _OPEN_STATUSES:
         return OrderStatus.PARTIALLY_FILLED if filled_qty > ZERO else OrderStatus.ACKED
     return OrderStatus.UNKNOWN_RECONCILING
+
+
+def is_canceled_expired_status(status: str) -> bool:
+    return str(status).strip().lower() in _EXPIRED_STATUSES
+
+
+def is_dms_canceled_unfilled(vs: VenueOrderState) -> bool:
+    """True if ``vs`` is an unfilled DMS (or venue) cancel for smoke acceptance.
+
+    The general mapper keeps ``canceled-expired`` → ``EXPIRED`` for OMS
+    semantics. Empirically verified 2026-12-02 on Lighter RH testnet: order
+    ``844424928870747`` (OrderExpiry=28d) was auto-canceled by a 360s DMS at
+    +363s, ``accountInactiveOrders`` reported ``canceled-expired`` (not
+    ``canceled``), and ``transaction_time`` landed at +375.9s. Acceptance
+    therefore treats both ``CANCELED`` and ``EXPIRED``-from-``canceled-expired``
+    as a valid unfilled DMS cancel when ``filled_qty == 0``.
+    """
+    if vs.filled_qty != ZERO:
+        return False
+    if vs.status is OrderStatus.CANCELED:
+        return True
+    if vs.status is OrderStatus.EXPIRED:
+        reason = str(vs.reason or "").strip().lower()
+        return reason in _EXPIRED_STATUSES or reason == ""
+    return False
 
 
 def parse_account(body: Any) -> Mapping[str, Any]:
@@ -380,7 +410,7 @@ def parse_next_nonce(body: Any) -> int | None:
         return None
 
 
-__all__ = ["LighterMarketSpec", "find_order", "map_order_status", "market_spec_for_symbol",
+__all__ = ["LighterMarketSpec", "find_order", "is_canceled_expired_status", "is_dms_canceled_unfilled", "map_order_status", "market_spec_for_symbol",
            "LIGHTER_COLLATERAL_ASSET", "mid_from_top", "parse_account", "parse_balances", "parse_next_nonce", "parse_order",
            "parse_order_book_details", "parse_order_book_top", "parse_orders", "parse_positions",
            "parse_trades", "raw_trade_fee_fields", "trade_fee_scale_candidates"]

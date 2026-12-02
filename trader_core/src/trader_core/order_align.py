@@ -44,23 +44,28 @@ def far_touch_price(mid: Decimal, tick: Decimal, side: Side, *,
 
 
 def protective_ioc_price(touch: Decimal, tick: Decimal, side: Side, *,
-                         bps: int = IOC_PROTECT_BPS) -> Decimal:
+                         bps: int | Decimal = IOC_PROTECT_BPS) -> Decimal:
     """IOC worst-acceptable limit: ``touch * (1 +/- bps/10_000)``, then buy-ceil / sell-floor.
 
     Taker rounding is the opposite of :func:`align_price` so the snapped price still
     covers the touch (more likely to fill) without inventing a wider bound than one tick.
+    ``bps`` may be an ``int`` or a ``Decimal``.
     """
     require_decimal("touch", touch)
     require_decimal("tick", tick)
     if touch <= ZERO or tick <= ZERO:
         raise ValueError("touch and tick must be positive")
-    if not isinstance(bps, int) or isinstance(bps, bool) or bps < 0:
-        raise ValueError("bps must be a non-negative int")
+    if isinstance(bps, bool) or not isinstance(bps, (int, Decimal)):
+        raise ValueError("bps must be a non-negative int or Decimal")
+    bps_d = bps if isinstance(bps, Decimal) else Decimal(bps)
+    require_decimal("bps", bps_d)
+    if bps_d < ZERO:
+        raise ValueError("bps must be a non-negative int or Decimal")
     if side is Side.BUY:
-        raw = touch * (ONE + Decimal(bps) / BPS)
+        raw = touch * (ONE + bps_d / BPS)
         snapped = (raw / tick).to_integral_value(rounding=ROUND_CEILING) * tick
     elif side is Side.SELL:
-        raw = touch * (ONE - Decimal(bps) / BPS)
+        raw = touch * (ONE - bps_d / BPS)
         snapped = (raw / tick).to_integral_value(rounding=ROUND_DOWN) * tick
     else:
         raise ValueError(f"unsupported side {side!r}")

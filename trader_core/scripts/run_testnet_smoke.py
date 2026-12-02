@@ -47,11 +47,11 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from trader_core.clock import SystemClock  # noqa: E402
 from trader_core.dead_man_switch import DmsVenueConfig, lighter_dms_config  # noqa: E402
-from trader_core.dec import ZERO, loads as dec_loads  # noqa: E402
+from trader_core.dec import ZERO, loads as dec_loads, require_decimal  # noqa: E402
 from trader_core.decision_loop import DecisionLoopConfig  # noqa: E402
 from trader_core.exec_arcus import (TESTNET_REST as ARCUS_REST, TESTNET_WS as ARCUS_WS,  # noqa: E402
-                                    ArcusExecution, fetch_bbo_mid, fetch_markets, fetch_ws_baseline_mid,
-                                    parse_bbo_mid)
+                                    ArcusExecution, fetch_bbo, fetch_markets,
+                                    fetch_ws_baseline, parse_bbo_mid, parse_bbo_top)
 from trader_core.order_align import (FAR_BUY_FRACTION, IOC_PROTECT_BPS, align_qty,  # noqa: E402
                                      far_touch_price, protective_ioc_price)  # noqa: E402
 from trader_core.exec_base import (DEFAULT_LIGHTER_PROFILE, BusinessRejectError, EnvironmentGuard,  # noqa: E402
@@ -63,8 +63,9 @@ from trader_core.exec_lighter import (INACTIVE_ORDERS_LIMIT, TESTNET_CHAIN_ID,  
                                       TESTNET_REST as L_REST, TESTNET_WS as L_WS,
                                       LighterExecution, LocalHttpLighterSigner, OfficialLighterSigner,
                                       OfficialSignerNotAvailable, RecordingSigner, fetch_public_json)
-from trader_core.lighter_rest import (market_spec_for_symbol, mid_from_top, parse_order_book_details,  # noqa: E402
-                                      parse_order_book_top, raw_trade_fee_fields, trade_fee_scale_candidates)
+from trader_core.lighter_rest import (is_dms_canceled_unfilled, market_spec_for_symbol, mid_from_top,  # noqa: E402
+                                      parse_order_book_details, parse_order_book_top, raw_trade_fee_fields,
+                                      trade_fee_scale_candidates)
 from trader_core.models import RiskDecision, Side, VenueId  # noqa: E402
 from trader_core.oms import (CURSOR_LIGHTER_COI, EventKind, ExchangeEvent, FillReport,  # noqa: E402
                              LIGHTER_MAX_CLIENT_ORDER_INDEX, LIGHTER_SAFE_ORDER_EXPIRY_PERIOD_MS,
@@ -82,6 +83,12 @@ DEFAULT_ARCUS_BBO_FIXTURE = ROOT / "tests" / "fixtures" / "arcus_testnet_bbo_BTC
 DMS_KILL_MARGIN_MS = 5_000
 POLL_INTERVAL_MS = 500
 POLL_TIMEOUT_MS = 8_000
+# Post-window DMS poll: live RH transaction_time lagged the cancel by ~13s
+# (order 844424928870747, cancel +363s, read API +375.9s). 5s margin + 8s poll
+# ended 3s early; 30s covers that lag.
+DMS_POST_WINDOW_POLL_TIMEOUT_MS = 30_000
+SLIPPAGE_BPS_DEFAULT = Decimal(IOC_PROTECT_BPS)
+SLIPPAGE_BPS_MAX = Decimal(500)
 VENUE_NAMES = {"arcus": VenueId.ARCUS, "hyperliquid": VenueId.HYPERLIQUID, "hl": VenueId.HYPERLIQUID,
                "lighter": VenueId.LIGHTER}
 
@@ -98,6 +105,18 @@ def load_dotenv(path: Path) -> None:
         k, v = k.strip(), v.strip().strip("'").strip('"')
         if k and k not in os.environ:
             os.environ[k] = v
+
+
+def parse_slippage_bps(raw: str | Decimal) -> Decimal:
+    """Parse ``--slippage-bps``: positive Decimal, at most ``SLIPPAGE_BPS_MAX`` (500)."""
+    try:
+        bps = raw if isinstance(raw, Decimal) else Decimal(str(raw))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"not a Decimal: {raw!r}") from exc
+    require_decimal("slippage-bps", bps)
+    if bps <= ZERO or bps > SLIPPAGE_BPS_MAX:
+        raise ValueError(f"must be positive and <= {SLIPPAGE_BPS_MAX}, got {bps}")
+    return bps
 
 
 def dms_wait_ms(window_ms: int, margin_ms: int = DMS_KILL_MARGIN_MS) -> int:
@@ -464,7 +483,7 @@ async def run_dms_kill(adapters: Mapping[VenueId, Any], symbol: str, natives: Ma
     wait = sleep_ms or default_sleep_ms
     run_id = make_run_id(clock, run_id)
     notes = ["--test-dms-kill: real E2E (far post-only, no immediate cancel; arm once; staged wait; "
-             "assert CANCELED and filled_qty==0). Disarm in finally."]
+             "assert CANCELED or canceled-expired with filled_qty==0). Disarm in finally."]
     notes.append(f"  run_id={run_id}")
     notes.append("  wait is derived from each venue window + "
                  f"{DMS_KILL_MARGIN_MS} ms margin (NOT a hard 65 s):")
@@ -527,14 +546,17 @@ async def run_dms_kill(adapters: Mapping[VenueId, Any], symbol: str, natives: Ma
             order = placed[v]
             vs = await _poll_order_until(
                 adapters[v], order.client_order_id,
-                lambda st: st is not None and is_canceled_unfilled(st),
+                lambda st: st is not None and is_dms_canceled_unfilled(st),
+                interval_ms=POLL_INTERVAL_MS,
+                timeout_ms=DMS_POST_WINDOW_POLL_TIMEOUT_MS,
                 sleep_ms=sleep_ms)
-            if vs is None or not is_canceled_unfilled(vs):
+            if vs is None or not is_dms_canceled_unfilled(vs):
                 raise SmokeCheckError(
-                    f"{v.value}: after window+5s expected CANCELED with filled_qty==0, got {vs}")
+                    f"{v.value}: after window+5s expected CANCELED or canceled-expired "
+                    f"with filled_qty==0, got {vs}")
             confirmed[v] = True
-            notes.append(f"  {v.value}: CANCELED filled_qty={vs.filled_qty} "
-                         f"status={vs.status.value} after wait_ms={due}")
+            notes.append(f"  {v.value}: DMS cancel filled_qty={vs.filled_qty} "
+                         f"status={vs.status.value} reason={vs.reason!r} after wait_ms={due}")
     except Exception as exc:
         failed.append(f"{type(exc).__name__}: {exc}")
         raise
@@ -621,12 +643,14 @@ async def run_phase3_roundtrip(adapters: Mapping[VenueId, Any], symbol: str,
                                specs: Mapping[VenueId, Mapping[str, Decimal]],
                                tops: Mapping[VenueId, tuple[Any, Any]] | None,
                                clock: Any, *, dry: bool = False,
-                               sleep_ms: Any = None, run_id: str | None = None) -> list[str]:
-    """Per-venue $q_usd IOC open (50 bps protection) then reduce-only IOC close, driven through OMS."""
+                               sleep_ms: Any = None, run_id: str | None = None,
+                               slippage_bps: Decimal | None = None) -> list[str]:
+    """Per-venue $q_usd IOC open (protective limit) then reduce-only IOC close, driven through OMS."""
     tops = tops or {}
     run_id = make_run_id(clock, run_id)
+    slip = SLIPPAGE_BPS_DEFAULT if slippage_bps is None else slippage_bps
     notes = [f"phase 3: per-venue ${q_usd} IOC open / reduce-only IOC close "
-             f"(protective limit {IOC_PROTECT_BPS} bps, tick/lot aligned); OMS updates; "
+             f"(protective limit {slip} bps, tick/lot aligned); OMS updates; "
              "assert flat BTC and no leftover working orders."]
     notes.append(f"  run_id={run_id}")
     if dry:
@@ -639,8 +663,8 @@ async def run_phase3_roundtrip(adapters: Mapping[VenueId, Any], symbol: str,
             native = natives[v]
             ask_touch = top_touch(Side.BUY, mid, tops.get(v))
             bid_touch = top_touch(Side.SELL, mid, tops.get(v))
-            buy_px = protective_ioc_price(ask_touch, sp["tick"], Side.BUY)
-            sell_px = protective_ioc_price(bid_touch, sp["tick"], Side.SELL)
+            buy_px = protective_ioc_price(ask_touch, sp["tick"], Side.BUY, bps=slip)
+            sell_px = protective_ioc_price(bid_touch, sp["tick"], Side.SELL, bps=slip)
             qty = align_qty(q_usd / mid, sp["lot"], buy_px, min_base=sp["min_base"], min_quote=sp["min_quote"])
             open_o = build_dummy_order(v, symbol, native, qty, buy_px, clock.now_ms(),
                                        tif=TimeInForce.IOC, side=Side.BUY,
@@ -669,8 +693,8 @@ async def run_phase3_roundtrip(adapters: Mapping[VenueId, Any], symbol: str,
             notes.append(f"  {v.value}: pre balances={pre_bals} positions={pre_pos}")
             ask_touch = top_touch(Side.BUY, mid, tops.get(v))
             bid_touch = top_touch(Side.SELL, mid, tops.get(v))
-            buy_px = protective_ioc_price(ask_touch, sp["tick"], Side.BUY)
-            sell_px = protective_ioc_price(bid_touch, sp["tick"], Side.SELL)
+            buy_px = protective_ioc_price(ask_touch, sp["tick"], Side.BUY, bps=slip)
+            sell_px = protective_ioc_price(bid_touch, sp["tick"], Side.SELL, bps=slip)
             qty = align_qty(q_usd / mid, sp["lot"], buy_px, min_base=sp["min_base"], min_quote=sp["min_quote"])
             open_o = build_dummy_order(v, symbol, native, qty, buy_px, clock.now_ms(),
                                        tif=TimeInForce.IOC, side=Side.BUY,
@@ -881,7 +905,15 @@ def main(argv: list[str] | None = None) -> int:
                     help="Sanitized Arcus /v1/markets JSON used when not fetching")
     ap.add_argument("--arcus-bbo-fixture", default=str(DEFAULT_ARCUS_BBO_FIXTURE),
                     help="Sanitized Arcus BBO JSON used when not fetching")
+    ap.add_argument("--slippage-bps", default=str(int(SLIPPAGE_BPS_DEFAULT)),
+                    help="Phase 3 IOC protection in bps around the opposite touch "
+                         f"(default {int(SLIPPAGE_BPS_DEFAULT)}; must be positive and "
+                         f"<= {int(SLIPPAGE_BPS_MAX)}). Widen on a testnet with a loose spread.")
     args = ap.parse_args(argv)
+    try:
+        slippage_bps = parse_slippage_bps(args.slippage_bps)
+    except ValueError as exc:
+        raise SystemExit(f"--slippage-bps: {exc}") from exc
 
     try:
         guard = EnvironmentGuard("testnet")
@@ -1017,7 +1049,7 @@ def main(argv: list[str] | None = None) -> int:
             windows[v] = cfg.window_ms
 
     notes = [f"dry_run={dry} fetch_public_books={fetch_books} venues={[v.value for v in venues]} "
-             f"symbol={args.symbol} q_usd={args.q_usd}",
+             f"symbol={args.symbol} q_usd={args.q_usd} slippage_bps={slippage_bps}",
              f"DecisionLoopConfig close_mode default={DecisionLoopConfig().close_mode}",
              f"Lighter deployment default={DEFAULT_LIGHTER_PROFILE.name} rest={L_REST}"]
     now = clock.now_ms()
@@ -1096,21 +1128,23 @@ def main(argv: list[str] | None = None) -> int:
         if fetch_books:
             mid_a: Decimal | None = None
             try:
-                mid_a = fetch_ws_baseline_mid(guard, ARCUS_WS, native_a)
-                notes.append(f"Arcus testnet WS first-frame baseline mid={mid_a} (official l2OrderbookUpdates)")
+                mid_a, top_a = fetch_ws_baseline(guard, ARCUS_WS, native_a)
+                notes.append(f"Arcus testnet WS first-frame baseline mid={mid_a} "
+                             f"bid={top_a[0]} ask={top_a[1]} (official l2OrderbookUpdates)")
             except Exception as exc:  # noqa: BLE001
                 notes.append(f"Arcus public WS baseline unavailable ({type(exc).__name__}: {exc}); "
                              f"falling back to official GET /v1/bbo/{{market}}")
-                mid_a = fetch_bbo_mid(guard, ARCUS_REST, native_a)
-                notes.append(f"Arcus testnet official BBO mid={mid_a}")
+                mid_a, top_a = fetch_bbo(guard, ARCUS_REST, native_a)
+                notes.append(f"Arcus testnet official BBO mid={mid_a} bid={top_a[0]} ask={top_a[1]}")
             mids[VenueId.ARCUS] = mid_a
+            tops[VenueId.ARCUS] = top_a
         else:
             bbo = dec_loads(Path(args.arcus_bbo_fixture).read_text())
             mid_a = parse_bbo_mid(bbo)
             mids[VenueId.ARCUS] = mid_a
             try:
-                tops[VenueId.ARCUS] = (Decimal(str(bbo["bestBid"]["price"])), Decimal(str(bbo["bestAsk"]["price"])))
-            except (KeyError, TypeError, ValueError):
+                tops[VenueId.ARCUS] = parse_bbo_top(bbo)
+            except (KeyError, TypeError, ValueError, Exception):  # noqa: BLE001
                 pass
             notes.append(f"Arcus testnet fixture BBO mid={mid_a} (sanitized official shape; not a mainnet book)")
         if listing_a is not None:
@@ -1142,7 +1176,7 @@ def main(argv: list[str] | None = None) -> int:
                                                 windows, clock, dry=False))
             if "3" in phases:
                 notes.extend(await run_phase3_roundtrip(adapters, args.symbol, natives, q_usd, mids, book_specs,
-                                                        tops, clock, dry=False))
+                                                        tops, clock, dry=False, slippage_bps=slippage_bps))
         finally:
             await _aclose_all()
 
@@ -1157,7 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
         if "3" in phases:
             notes += phase3_note()
             notes += _run(run_phase3_roundtrip(adapters, args.symbol, natives, q_usd, mids, book_specs,
-                                               tops, clock, dry=True))
+                                               tops, clock, dry=True, slippage_bps=slippage_bps))
     else:
         try:
             asyncio.run(_run_live())

@@ -412,10 +412,19 @@ class LighterExecution:
             raise BusinessRejectError(self.venue, "Lighter has no FOK time-in-force")
         base, px = self._ints(order)
         order_expiry = self._guard_order_expiry(order)
+        # Official lighter-go c2986f02: MarketOrder requires TIF ImmediateOrCancel,
+        # OrderExpiry NilOrderExpiry (0), TriggerPrice 0. Price is the protection
+        # (worst acceptable) limit, already tick-aligned by the caller. ReduceOnly
+        # 0 or 1 is allowed. Non-IOC stays LimitOrder. LIMIT+IOC is also valid in
+        # Validate() but RH testnet rejected it with official 62007 (see snapshot).
+        if order.request.tif is TimeInForce.IOC:
+            order_type = ORDER_TYPE_MARKET
+        else:
+            order_type = ORDER_TYPE_LIMIT
         tx_info = self.signer.sign_create_order(
             market_index=self._market(order), client_order_index=coi, base_amount=base, price=px,
             is_ask=0 if order.request.side is Side.BUY else 1,
-            order_type=ORDER_TYPE_LIMIT, time_in_force=TIF_WIRE[order.request.tif],
+            order_type=order_type, time_in_force=TIF_WIRE[order.request.tif],
             reduce_only=1 if order.request.reduce_only else 0, trigger_price=0,
             order_expiry=order_expiry,
             nonce=nonce, api_key_index=self.api_key_index, account_index=self.account_index,

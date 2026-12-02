@@ -56,3 +56,15 @@ def test_protective_ioc_buy_ceils_and_sell_floors() -> None:
     # 59999.95 * 0.995 = 59699.95025 -> floor to 59699.9
     assert sell == Decimal("59699.9")
     assert IOC_PROTECT_BPS == 50
+
+
+def test_protective_ioc_accepts_decimal_bps_and_rejects_negative() -> None:
+    tick = Decimal("0.1")
+    ask = Decimal("60000.05")
+    with_int = protective_ioc_price(ask, tick, Side.BUY, bps=50)
+    with_dec = protective_ioc_price(ask, tick, Side.BUY, bps=Decimal("50"))
+    assert with_int == with_dec == Decimal("60300.1")
+    with pytest.raises(ValueError, match="bps"):
+        protective_ioc_price(ask, tick, Side.BUY, bps=-1)
+    with pytest.raises(ValueError, match="bps"):
+        protective_ioc_price(ask, tick, Side.BUY, bps="50")  # type: ignore[arg-type]

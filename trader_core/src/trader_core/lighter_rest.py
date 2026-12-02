@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Mapping
 
-from trader_core.dec import ZERO, require_decimal
+from trader_core.dec import BPS, ZERO, require_decimal
 from trader_core.models import VenueId
 from trader_core.oms import FillReport, OrderStatus, VenueOrderState
 
@@ -110,29 +110,42 @@ def parse_positions(body: Any) -> tuple[dict[str, Any], ...]:
     return tuple(out)
 
 
+# Perp-margin label for top-level ``collateral`` / ``available_balance``.
+# Matches ``registry.VENUE_COLLATERAL[LIGHTER]`` ("USDC"). Official Lighter RH settlement
+# is USDG (docs.lighter.xyz robinhood-chain/overview); we do not use "USDG" here because
+# ``assets[]`` already has a USDG *spot* row (see docs_snapshot/SPRINT5C3_ACCOUNT_DMS_PHASE3_20261202.md).
+LIGHTER_COLLATERAL_ASSET = "USDC"
+
+
 def parse_balances(body: Any) -> tuple[dict[str, Any], ...]:
-    """Sans-I/O balances from ``assets[]``, or account-level collateral when assets are absent."""
+    """Sans-I/O balances: top-level perp margin plus ``assets[]`` spot rows.
+
+    Official ``DetailedAccount.collateral`` is the margin *total* and
+    ``available_balance`` is the margin *available*. Those are always emitted as
+    a row labelled :data:`LIGHTER_COLLATERAL_ASSET` (``USDC``) when present.
+    ``assets[]`` rows are kept (``total=balance``, ``available=balance-locked_balance``)
+    except a spot row whose symbol equals the collateral label, which would collide
+    with the perp-margin row (top-level fields win).
+    """
     acct = parse_account(body)
-    assets = acct.get("assets") or []
     out: list[dict[str, Any]] = []
-    if isinstance(assets, list) and assets:
-        for row in assets:
-            if not isinstance(row, Mapping):
-                continue
-            symbol = str(row.get("symbol") or "")
-            if not symbol:
-                continue
-            total = _dec(row.get("balance", "0"), "balance")
-            locked = _dec(row.get("locked_balance", "0"), "locked_balance", default=ZERO)
-            available = total - locked
-            out.append({"asset": symbol, "total": total, "available": available})
-        return tuple(out)
-    # TODO: VERIFY_FROM_DOCS token code when only account-level collateral/available_balance exist.
+    seen: set[str] = set()
     if "collateral" in acct or "available_balance" in acct:
         total = _dec(acct.get("collateral", "0"), "collateral")
         available = _dec(acct.get("available_balance", "0"), "available_balance")
-        return ({"asset": "collateral", "total": total, "available": available},)
-    return ()
+        out.append({"asset": LIGHTER_COLLATERAL_ASSET, "total": total, "available": available})
+        seen.add(LIGHTER_COLLATERAL_ASSET)
+    for row in acct.get("assets") or []:
+        if not isinstance(row, Mapping):
+            continue
+        symbol = str(row.get("symbol") or "")
+        if not symbol or symbol in seen:
+            continue
+        total = _dec(row.get("balance", "0"), "balance")
+        locked = _dec(row.get("locked_balance", "0"), "locked_balance", default=ZERO)
+        out.append({"asset": symbol, "total": total, "available": total - locked})
+        seen.add(symbol)
+    return tuple(out)
 
 
 def _order_filled_qty(row: Mapping[str, Any]) -> Decimal:
@@ -313,6 +326,40 @@ def mid_from_top(best_bid: Decimal | None, best_ask: Decimal | None) -> Decimal 
     return best_bid if best_bid is not None else best_ask
 
 
+
+def trade_fee_scale_candidates(size: Decimal, price: Decimal, taker_fee: Any, maker_fee: Any) -> tuple[dict[str, Any], ...]:
+    """Candidate interpretations of official int32 ``taker_fee`` / ``maker_fee``.
+
+    The unit is not in the official extract (# TODO: VERIFY_FROM_DOCS). This helper
+    does not pick a scale; it only reports raw values and implied bps of notional
+    under common integer divisors.
+    """
+    notional = size * price
+    raw_t = _dec(taker_fee, "taker_fee", default=ZERO)
+    raw_m = _dec(maker_fee, "maker_fee", default=ZERO)
+    out: list[dict[str, Any]] = []
+    for div in (1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 100_000_000):
+        scale = Decimal(div)
+        taker = raw_t / scale
+        maker = raw_m / scale
+        row: dict[str, Any] = {"divisor": div, "taker_fee": taker, "maker_fee": maker}
+        if notional != ZERO:
+            row["taker_implied_bps"] = taker / notional * BPS
+            row["maker_implied_bps"] = maker / notional * BPS
+        out.append(row)
+    return tuple(out)
+
+
+def raw_trade_fee_fields(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Pull official ``taker_fee`` / ``maker_fee`` / ``size`` / ``price`` (and ids) without scaling."""
+    out: dict[str, Any] = {}
+    for key in ("trade_id", "trade_id_str", "size", "price", "usd_amount", "taker_fee", "maker_fee",
+                "type", "market_id", "is_maker_ask", "timestamp"):
+        if key in row:
+            out[key] = row[key]
+    return out
+
+
 def parse_next_nonce(body: Any) -> int | None:
     """Parse official GET /api/v1/nextNonce body.
 
@@ -334,6 +381,6 @@ def parse_next_nonce(body: Any) -> int | None:
 
 
 __all__ = ["LighterMarketSpec", "find_order", "map_order_status", "market_spec_for_symbol",
-           "mid_from_top", "parse_account", "parse_balances", "parse_next_nonce", "parse_order",
+           "LIGHTER_COLLATERAL_ASSET", "mid_from_top", "parse_account", "parse_balances", "parse_next_nonce", "parse_order",
            "parse_order_book_details", "parse_order_book_top", "parse_orders", "parse_positions",
-           "parse_trades"]
+           "parse_trades", "raw_trade_fee_fields", "trade_fee_scale_candidates"]

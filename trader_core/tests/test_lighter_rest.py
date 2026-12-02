@@ -7,9 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from trader_core.lighter_rest import (find_order, map_order_status, market_spec_for_symbol, mid_from_top,
-                                      parse_balances, parse_next_nonce, parse_order_book_details,
-                                      parse_order_book_top, parse_orders, parse_positions, parse_trades)
+from trader_core.lighter_rest import (LIGHTER_COLLATERAL_ASSET, find_order, map_order_status,
+                                      market_spec_for_symbol, mid_from_top, parse_balances, parse_next_nonce,
+                                      parse_order_book_details, parse_order_book_top, parse_orders,
+                                      parse_positions, parse_trades, trade_fee_scale_candidates)
 from trader_core.oms import OrderStatus
 
 D = Decimal
@@ -55,7 +56,8 @@ def test_position_sign_refused_if_not_unit() -> None:
 def test_balances_fallback_label_when_assets_missing() -> None:
     body = {"accounts": [{"available_balance": "7", "collateral": "9"}]}
     bals = parse_balances(body)
-    assert bals[0]["asset"] == "collateral" and bals[0]["total"] == D("9") and bals[0]["available"] == D("7")
+    assert bals[0]["asset"] == LIGHTER_COLLATERAL_ASSET == "USDC"
+    assert bals[0]["total"] == D("9") and bals[0]["available"] == D("7")
 
 
 def test_find_order_and_status_mapping() -> None:
@@ -101,3 +103,46 @@ def test_next_nonce() -> None:
     # Unofficial alias kept only so older local fixtures still parse.
     assert parse_next_nonce({"next_nonce": "17"}) == 17
     assert parse_next_nonce({"code": 200}) is None
+
+
+def test_rh_testnet_account_fixture_exposes_perp_margin_and_keeps_assets() -> None:
+    body = json.loads((FIXTURES / "lighter_rh_testnet_account_244_sanitized.json").read_text())
+    bals = parse_balances(body)
+    by = {r["asset"]: r for r in bals}
+    assert by["USDC"]["total"] == D("500.000000") and by["USDC"]["available"] == D("500.000000")
+    # USDG is the official RH settlement token in assets[] (spot balance 0) and must not
+    # overwrite or replace the USDC-labelled perp-margin row.
+    assert by["USDG"]["total"] == D("0.000000") and by["USDG"]["available"] == D("0.000000")
+    assert by["ETH"]["total"] == D("1.00000000")
+    assert "rhNVDA" in by and "rhSPY" in by
+    # top-level row comes first
+    assert bals[0]["asset"] == "USDC"
+    poss = parse_positions(body)
+    btc = next(p for p in poss if p["native_symbol"] == "BTC")
+    assert btc["qty"] == D("0.00000") and btc["market_id"] == 4096
+
+
+def test_balances_prefer_top_level_margin_over_duplicate_usdc_asset() -> None:
+    body = {"accounts": [{
+        "collateral": "500", "available_balance": "400",
+        "assets": [{"symbol": "USDC", "balance": "1", "locked_balance": "0"},
+                   {"symbol": "ETH", "balance": "2", "locked_balance": "0.5"}],
+    }]}
+    bals = parse_balances(body)
+    assert [r["asset"] for r in bals] == ["USDC", "ETH"]
+    assert bals[0]["total"] == D("500") and bals[0]["available"] == D("400")
+    assert bals[1]["total"] == D("2") and bals[1]["available"] == D("1.5")
+
+
+def test_canceled_status_enum_includes_plain_canceled() -> None:
+    assert map_order_status("canceled", D(0)) is OrderStatus.CANCELED
+    assert map_order_status("canceled-liquidation", D(0)) is OrderStatus.CANCELED
+    assert map_order_status("open", D(0)) is OrderStatus.ACKED
+
+
+def test_fee_scale_candidates_do_not_pick_a_scale() -> None:
+    rows = trade_fee_scale_candidates(D("0.001"), D("60000"), 50, 10)
+    assert rows[0]["divisor"] == 1 and rows[0]["taker_fee"] == D(50)
+    # 50 / 0.001 / 60000 * 10000 bps = 50 / 60 * 10000
+    assert "taker_implied_bps" in rows[0]
+    assert any(r["divisor"] == 1_000_000 for r in rows)

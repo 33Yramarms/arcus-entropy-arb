@@ -4,7 +4,8 @@ from decimal import Decimal
 import pytest
 
 from trader_core.models import Side
-from trader_core.order_align import align_price, align_qty, far_touch_price
+from trader_core.order_align import (IOC_PROTECT_BPS, align_price, align_qty, far_touch_price,
+                                     protective_ioc_price)
 
 
 def test_far_buy_floors_and_sell_ceils_for_rh_mid_60378_5() -> None:
@@ -42,3 +43,16 @@ def test_align_rejects_non_positive_tick_or_lot() -> None:
         align_price(Decimal("1"), Decimal("0"), Side.BUY)
     with pytest.raises(ValueError):
         align_qty(Decimal("1"), Decimal("0"), Decimal("1"))
+
+
+def test_protective_ioc_buy_ceils_and_sell_floors() -> None:
+    tick = Decimal("0.1")
+    ask = Decimal("60000.05")
+    bid = Decimal("59999.95")
+    buy = protective_ioc_price(ask, tick, Side.BUY, bps=50)
+    sell = protective_ioc_price(bid, tick, Side.SELL, bps=50)
+    # 60000.05 * 1.005 = 60300.05025 -> ceil to 60300.1
+    assert buy == Decimal("60300.1")
+    # 59999.95 * 0.995 = 59699.95025 -> floor to 59699.9
+    assert sell == Decimal("59699.9")
+    assert IOC_PROTECT_BPS == 50

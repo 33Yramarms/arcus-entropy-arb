@@ -51,19 +51,23 @@ from trader_core.decision_loop import DecisionLoopConfig  # noqa: E402
 from trader_core.exec_arcus import (TESTNET_REST as ARCUS_REST, TESTNET_WS as ARCUS_WS,  # noqa: E402
                                     ArcusExecution, fetch_bbo_mid, fetch_markets, fetch_ws_baseline_mid,
                                     parse_bbo_mid)
-from trader_core.order_align import FAR_BUY_FRACTION, align_qty, far_touch_price  # noqa: E402
+from trader_core.order_align import (FAR_BUY_FRACTION, IOC_PROTECT_BPS, align_qty,  # noqa: E402
+                                     far_touch_price, protective_ioc_price)  # noqa: E402
 from trader_core.exec_base import (DEFAULT_LIGHTER_PROFILE, EnvironmentGuard, EnvironmentViolation,  # noqa: E402
                                    MAINNET_DENIED_HOSTS, MAINNET_DENIED_WSS, TESTNET_HOSTS, install_redaction)
 from trader_core.exec_hyperliquid import (TESTNET_REST as HL_REST, TESTNET_WS as HL_WS,  # noqa: E402
                                           HyperliquidExecution, fetch_all_mids)
-from trader_core.exec_lighter import (TESTNET_CHAIN_ID, TESTNET_REST as L_REST, TESTNET_WS as L_WS,  # noqa: E402
+from trader_core.exec_lighter import (INACTIVE_ORDERS_LIMIT, TESTNET_CHAIN_ID,  # noqa: E402
+                                      TESTNET_REST as L_REST, TESTNET_WS as L_WS,
                                       LighterExecution, LocalHttpLighterSigner, OfficialLighterSigner,
                                       OfficialSignerNotAvailable, RecordingSigner, fetch_public_json)
 from trader_core.lighter_rest import (market_spec_for_symbol, mid_from_top, parse_order_book_details,  # noqa: E402
-                                      parse_order_book_top)
-from trader_core.models import Side, VenueId  # noqa: E402
-from trader_core.oms import (LIGHTER_SAFE_ORDER_EXPIRY_PERIOD_MS, OrderRequest, OrderSnapshot,  # noqa: E402
-                             OrderStatus, OrderType, TimeInForce, LegRole)  # noqa: E402
+                                      parse_order_book_top, raw_trade_fee_fields, trade_fee_scale_candidates)
+from trader_core.models import RiskDecision, Side, VenueId  # noqa: E402
+from trader_core.oms import (EventKind, ExchangeEvent, FillReport, LIGHTER_SAFE_ORDER_EXPIRY_PERIOD_MS,  # noqa: E402
+                             LegRole, MemoryOmsStore, OmsConfig, OrderManager, OrderRequest, OrderSnapshot,
+                             OrderStatus, OrderType, QueryResult, TimeInForce, VenueOrderState,
+                             make_client_order_id)  # noqa: E402
 from trader_core.registry_sync import (load_config, parse_arcus_specs, parse_lighter_specs,  # noqa: E402
                                        registry_from_config)
 
@@ -124,18 +128,23 @@ def _smoke_expiry_ms(venue: VenueId, tif: TimeInForce, clock_ms: int) -> int:
     return clock_ms + 40 * 86_400_000
 
 
+_SMOKE_COI = {"n": 1}
+
+
 def build_dummy_order(venue: VenueId, symbol: str, native: str, qty: Decimal, price: Decimal,
-                      clock_ms: int, *, tif: TimeInForce = TimeInForce.POST_ONLY) -> OrderSnapshot:
-    req = OrderRequest(intent_id="smoke-1", group_id="smoke-1", role=LegRole.PRIMARY, leg=0, attempt=0,
-                       venue=venue, canonical_symbol=symbol, native_symbol=native, side=Side.BUY,
-                       qty=qty, price=price, order_type=OrderType.LIMIT, tif=tif, risk_ref="smoke",
-                       expiry_ms=_smoke_expiry_ms(venue, tif, clock_ms))
-    # client id is allocated like the OMS does for a dry run (not persisted)
-    from trader_core.oms import make_client_order_id
+                      clock_ms: int, *, tif: TimeInForce = TimeInForce.POST_ONLY,
+                      reduce_only: bool = False, side: Side = Side.BUY,
+                      intent_id: str = "smoke-1", group_id: str = "smoke-1",
+                      attempt: int = 0) -> OrderSnapshot:
+    req = OrderRequest(intent_id=intent_id, group_id=group_id, role=LegRole.PRIMARY, leg=0, attempt=attempt,
+                       venue=venue, canonical_symbol=symbol, native_symbol=native, side=side,
+                       qty=qty, price=price, order_type=OrderType.LIMIT, tif=tif, risk_ref=intent_id,
+                       reduce_only=reduce_only, expiry_ms=_smoke_expiry_ms(venue, tif, clock_ms))
     cid = make_client_order_id(req)
     extra: dict = {}
     if venue is VenueId.LIGHTER:
-        extra = {"client_order_index": 1, "nonce": 1}
+        _SMOKE_COI["n"] += 1
+        extra = {"client_order_index": _SMOKE_COI["n"], "nonce": None}
     return OrderSnapshot(cid, req, OrderStatus.RESERVED, ZERO, ZERO, ZERO, clock_ms, clock_ms, **extra)
 
 
@@ -169,6 +178,397 @@ def book_spec(listing: Any, *, min_base: Decimal = ZERO) -> dict[str, Decimal]:
         "min_base": min_base,
         "min_quote": listing.min_notional or ZERO,
     }
+
+
+class SmokeCheckError(Exception):
+    """A live/unit smoke assertion failed; main maps this to a non-zero exit."""
+
+
+def is_open_venue_status(status: OrderStatus) -> bool:
+    return status in (OrderStatus.ACKED, OrderStatus.PARTIALLY_FILLED)
+
+
+def is_canceled_unfilled(vs: VenueOrderState) -> bool:
+    return vs.status is OrderStatus.CANCELED and vs.filled_qty == ZERO
+
+
+def position_qty(positions: Any, native: str) -> Decimal:
+    total = ZERO
+    for p in positions or ():
+        sym = getattr(p, "native_symbol", None) or (p.get("native_symbol") if isinstance(p, dict) else None)
+        if str(sym).upper() == native.upper() or str(sym).upper().startswith(native.upper() + "-"):
+            qty = getattr(p, "qty", None)
+            if qty is None and isinstance(p, dict):
+                qty = p.get("qty")
+            total += Decimal(str(qty))
+    return total
+
+
+def top_touch(side: Side, mid: Decimal, top: tuple[Any, Any] | None) -> Decimal:
+    """Best opposite price: buy lifts the ask, sell hits the bid; mid is the fallback."""
+    if top is not None:
+        bid, ask = top
+        if side is Side.BUY and ask is not None:
+            return ask
+        if side is Side.SELL and bid is not None:
+            return bid
+    return mid
+
+
+class _NoopGateway:
+    def submit(self, order: OrderSnapshot) -> None:
+        return None
+
+    def cancel(self, order: OrderSnapshot) -> None:
+        return None
+
+    def query(self, venue: VenueId, client_order_id: str) -> QueryResult:
+        return QueryResult(found=None)
+
+    def poll(self, now_ms: int) -> list:
+        return []
+
+
+def make_smoke_oms(clock: Any) -> OrderManager:
+    return OrderManager(MemoryOmsStore(), clock, _NoopGateway(), OmsConfig())
+
+
+def oms_register_and_submit(oms: OrderManager, req: OrderRequest, now_ms: int) -> OrderSnapshot:
+    decision = RiskDecision(req.risk_ref, True, (), now_ms)
+    res = oms.reserve(req, decision)
+    if not res.ok or res.order is None:
+        raise SmokeCheckError(f"OMS reserve failed: {res.reason}")
+    if not oms.submit(res.order.client_order_id):
+        raise SmokeCheckError(f"OMS submit failed for {res.order.client_order_id}")
+    snap = oms.get(res.order.client_order_id)
+    if snap is None:
+        raise SmokeCheckError("OMS lost the reserved order")
+    return snap
+
+
+def oms_apply_query(oms: OrderManager, cid: str, vs: VenueOrderState | None, now_ms: int) -> OrderSnapshot:
+    o = oms.get(cid)
+    if o is None:
+        raise SmokeCheckError(f"OMS has no order {cid}")
+    if vs is None:
+        return o
+    if vs.filled_qty > ZERO:
+        fill = FillReport(
+            venue=o.venue, trade_id=f"smoke-{cid}-{vs.filled_qty}", client_order_id=cid,
+            qty=vs.filled_qty - o.filled_qty if vs.filled_qty > o.filled_qty else vs.filled_qty,
+            price=o.request.price, fee_usd=ZERO, liquidity="taker", ts_ms=now_ms,
+        )
+        if fill.qty > ZERO:
+            oms.on_event(ExchangeEvent(EventKind.FILL, o.venue, cid, now_ms, fill=fill))
+    o = oms.get(cid)
+    assert o is not None
+    if o.terminal:
+        return o
+    if vs.status is OrderStatus.ACKED or vs.status is OrderStatus.PARTIALLY_FILLED:
+        oms.on_event(ExchangeEvent(EventKind.ACK, o.venue, cid, now_ms,
+                                   exchange_order_id=vs.exchange_order_id))
+    elif vs.status is OrderStatus.CANCELED:
+        oms.on_event(ExchangeEvent(EventKind.CANCELED, o.venue, cid, now_ms,
+                                   exchange_order_id=vs.exchange_order_id, reason=vs.reason))
+    elif vs.status is OrderStatus.EXPIRED:
+        oms.on_event(ExchangeEvent(EventKind.EXPIRED, o.venue, cid, now_ms, reason=vs.reason))
+    elif vs.status is OrderStatus.REJECTED:
+        oms.on_event(ExchangeEvent(EventKind.REJECT, o.venue, cid, now_ms, reason=vs.reason))
+    out = oms.get(cid)
+    assert out is not None
+    return out
+
+
+async def default_sleep_ms(ms: int) -> None:
+    """Live waiter: integer-second ceil so we never pass a float to sleep from this helper."""
+    if ms <= 0:
+        return
+    await asyncio.sleep((ms + 999) // 1000)
+
+
+async def run_dms_kill(adapters: Mapping[VenueId, Any], symbol: str, natives: Mapping[VenueId, str],
+                       q_usd: Decimal, mids: Mapping[VenueId, Decimal],
+                       specs: Mapping[VenueId, Mapping[str, Decimal]],
+                       windows: Mapping[VenueId, int], clock: Any, *,
+                       dry: bool = False,
+                       sleep_ms: Any = None) -> list[str]:
+    """Real E2E venue-side auto-cancel: far post-only, assert OPEN, arm, staged wait, assert CANCELED.
+
+    Always fallback-cancels still-open orders and disarms the switch in ``finally`` so a leftover
+    deadline cannot cancel later Phase 3 / later-session orders (Arcus/HL abort; Lighter TIF=2).
+    """
+    wait = sleep_ms or default_sleep_ms
+    notes = ["--test-dms-kill: real E2E (far post-only, no immediate cancel; arm once; staged wait; "
+             "assert CANCELED and filled_qty==0). Disarm in finally."]
+    notes.append("  wait is derived from each venue window + "
+                 f"{DMS_KILL_MARGIN_MS} ms margin (NOT a hard 65 s):")
+    for v, w in windows.items():
+        wait_v = dms_wait_ms(w)
+        notes.append(f"  {v.value}: window_ms={w} wait_ms={wait_v} ({(wait_v + 999) // 1000} s)")
+    if dry:
+        notes.append("  dry-run: not sleeping, not querying the venue, not sending a live order.")
+        for v, ad in adapters.items():
+            if v not in mids:
+                notes.append(f"  {v.value}: skipped (no TESTNET mid)")
+                continue
+            mid, sp = mids[v], specs[v]
+            far = far_touch_price(mid, sp["tick"], Side.BUY, fraction=FAR_BUY_FRACTION)
+            qty = align_qty(q_usd / mid, sp["lot"], far, min_base=sp["min_base"], min_quote=sp["min_quote"])
+            order = build_dummy_order(v, symbol, natives[v], qty, far, clock.now_ms(),
+                                      intent_id=f"dms-kill-{v.value}")
+            await ad.submit_order(order)
+            notes.append(f"  {v.value}: dry-signed post-only far={far} qty={qty} "
+                         f"client_order_id={order.client_order_id}")
+        return notes
+
+    placed: dict[VenueId, OrderSnapshot] = {}
+    failed: list[str] = []
+    try:
+        for v, ad in adapters.items():
+            if v not in mids:
+                raise SmokeCheckError(f"{v.value}: no TESTNET mid; refusing a mainnet fallback")
+            mid, sp = mids[v], specs[v]
+            far = far_touch_price(mid, sp["tick"], Side.BUY, fraction=FAR_BUY_FRACTION)
+            qty = align_qty(q_usd / mid, sp["lot"], far, min_base=sp["min_base"], min_quote=sp["min_quote"])
+            order = build_dummy_order(v, symbol, natives[v], qty, far, clock.now_ms(),
+                                      intent_id=f"dms-kill-{v.value}")
+            await ad.submit_order(order)
+            placed[v] = order
+            q = await ad.query_order(order.client_order_id)
+            vs = q.found
+            if vs is None or not is_open_venue_status(vs.status):
+                raise SmokeCheckError(
+                    f"{v.value}: expected OPEN/active after post-only, got {vs}")
+            notes.append(f"  {v.value}: OPEN client_order_id={order.client_order_id} "
+                         f"status={vs.status.value} filled_qty={vs.filled_qty} far={far} qty={qty}")
+        armed_at = clock.now_ms()
+        for v, ad in adapters.items():
+            deadline = armed_at + windows[v]
+            ack = await ad.set_dead_man_switch(deadline)
+            notes.append(f"  {v.value}: armed DMS deadline_ms={ack.deadline_ms} "
+                         f"(window_ms={windows[v]}); not renewing")
+        schedule = sorted((dms_wait_ms(windows[v]), v) for v in placed)
+        elapsed = 0
+        for due, v in schedule:
+            delta = due - elapsed
+            if delta > 0:
+                await wait(delta)
+                elapsed += delta
+            order = placed[v]
+            q = await adapters[v].query_order(order.client_order_id)
+            vs = q.found
+            if vs is None or not is_canceled_unfilled(vs):
+                raise SmokeCheckError(
+                    f"{v.value}: after window+5s expected CANCELED with filled_qty==0, got {vs}")
+            notes.append(f"  {v.value}: CANCELED filled_qty={vs.filled_qty} "
+                         f"status={vs.status.value} after wait_ms={due}")
+    except Exception as exc:
+        failed.append(f"{type(exc).__name__}: {exc}")
+        raise
+    finally:
+        for v, order in placed.items():
+            try:
+                q = await adapters[v].query_order(order.client_order_id)
+                vs = q.found
+                if vs is not None and is_open_venue_status(vs.status):
+                    await adapters[v].cancel_order(order)
+                    notes.append(f"  {v.value}: fallback cancel_order {order.client_order_id}")
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"  {v.value}: fallback cancel failed ({type(exc).__name__}: {exc})")
+        for v, ad in adapters.items():
+            try:
+                await ad.set_dead_man_switch(None)
+                notes.append(f"  {v.value}: DMS disarmed (set_dead_man_switch(None))")
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"  {v.value}: DMS disarm failed ({type(exc).__name__}: {exc})")
+    if failed:
+        raise SmokeCheckError(failed[0])
+    return notes
+
+
+async def _print_lighter_fee_fields(ad: Any, native: str, notes: list[str]) -> None:
+    body: Any = None
+    src = "/api/v1/trades"
+    try:
+        mid = None
+        listing = getattr(ad, "registry", None)
+        if listing is not None:
+            lst = ad.registry.listing(VenueId.LIGHTER, native) if hasattr(ad, "registry") else None
+            mid = None if lst is None else lst.market_id
+        fetcher = getattr(ad, "query_account_trades", None)
+        if fetcher is not None:
+            body = await fetcher(market_id=mid, limit=20)
+    except Exception as exc:  # noqa: BLE001
+        notes.append(f"  lighter trades fetch failed ({type(exc).__name__}: {exc}); "
+                     "falling back to accountInactiveOrders")
+        try:
+            auth = {"Authorization": ad._auth_token()}
+            body = await ad._get("/api/v1/accountInactiveOrders", {
+                "account_index": str(ad.account_index), "limit": str(INACTIVE_ORDERS_LIMIT),
+            }, headers=auth)
+            src = "/api/v1/accountInactiveOrders"
+        except Exception as exc2:  # noqa: BLE001
+            notes.append(f"  lighter accountInactiveOrders fallback failed ({type(exc2).__name__}: {exc2})")
+            return
+    if not isinstance(body, dict):
+        notes.append(f"  lighter {src}: unexpected body type {type(body).__name__}")
+        return
+    rows = body.get("trades") or body.get("orders") or []
+    notes.append(f"  lighter fee raw fields from {src} (sanitized; scale is TODO: VERIFY_FROM_DOCS):")
+    shown = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        fields = raw_trade_fee_fields(row)
+        if "taker_fee" not in fields and "maker_fee" not in fields:
+            # inactive-order fallback: print official fee-like strings if present
+            extra = {k: row[k] for k in ("integrator_taker_fee", "integrator_maker_fee",
+                                         "filled_base_amount", "filled_quote_amount", "price",
+                                         "status") if k in row}
+            if extra:
+                notes.append(f"    order_fields={extra}")
+                shown += 1
+            continue
+        notes.append(f"    raw={fields}")
+        try:
+            size = Decimal(str(fields.get("size", "0")))
+            price = Decimal(str(fields.get("price", "0")))
+            cands = trade_fee_scale_candidates(size, price, fields.get("taker_fee", 0),
+                                               fields.get("maker_fee", 0))
+            brief = ", ".join(f"div={c['divisor']} taker={c['taker_fee']}"
+                              + (f" bps={c['taker_implied_bps']}" if "taker_implied_bps" in c else "")
+                              for c in cands)
+            notes.append(f"    candidates: {brief}")
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"    candidates unavailable ({type(exc).__name__}: {exc})")
+        shown += 1
+        if shown >= 5:
+            break
+    if shown == 0:
+        notes.append("    (no trades / fee fields in the response)")
+
+
+async def run_phase3_roundtrip(adapters: Mapping[VenueId, Any], symbol: str,
+                               natives: Mapping[VenueId, str], q_usd: Decimal,
+                               mids: Mapping[VenueId, Decimal],
+                               specs: Mapping[VenueId, Mapping[str, Decimal]],
+                               tops: Mapping[VenueId, tuple[Any, Any]] | None,
+                               clock: Any, *, dry: bool = False) -> list[str]:
+    """Per-venue $q_usd IOC open (50 bps protection) then reduce-only IOC close, driven through OMS."""
+    tops = tops or {}
+    notes = [f"phase 3: per-venue ${q_usd} IOC open / reduce-only IOC close "
+             f"(protective limit {IOC_PROTECT_BPS} bps, tick/lot aligned); OMS updates; "
+             "assert flat BTC and no leftover working orders."]
+    if dry:
+        notes.append("  dry-run: local sign only (zero network, no venue asserts).")
+        for v, ad in adapters.items():
+            if v not in mids:
+                notes.append(f"  {v.value}: skipped (no TESTNET mid)")
+                continue
+            mid, sp = mids[v], specs[v]
+            native = natives[v]
+            ask_touch = top_touch(Side.BUY, mid, tops.get(v))
+            bid_touch = top_touch(Side.SELL, mid, tops.get(v))
+            buy_px = protective_ioc_price(ask_touch, sp["tick"], Side.BUY)
+            sell_px = protective_ioc_price(bid_touch, sp["tick"], Side.SELL)
+            qty = align_qty(q_usd / mid, sp["lot"], buy_px, min_base=sp["min_base"], min_quote=sp["min_quote"])
+            open_o = build_dummy_order(v, symbol, native, qty, buy_px, clock.now_ms(),
+                                       tif=TimeInForce.IOC, side=Side.BUY,
+                                       intent_id=f"p3-open-{v.value}")
+            close_o = build_dummy_order(v, symbol, native, qty, sell_px, clock.now_ms(),
+                                        tif=TimeInForce.IOC, side=Side.SELL, reduce_only=True,
+                                        intent_id=f"p3-close-{v.value}")
+            await ad.submit_order(open_o)
+            await ad.submit_order(close_o)
+            notes.append(f"  {v.value}: dry-signed IOC open {qty}@{buy_px} and reduce-only close "
+                         f"{qty}@{sell_px} (touch_ask={ask_touch} touch_bid={bid_touch} mid={mid})")
+        return notes
+
+    oms = make_smoke_oms(clock)
+    leftover_flatten: list[str] = []
+    try:
+        for v, ad in adapters.items():
+            if v not in mids:
+                raise SmokeCheckError(f"{v.value}: no TESTNET mid; refusing a mainnet fallback")
+            mid, sp = mids[v], specs[v]
+            native = natives[v]
+            pre_bals = await ad.query_balances()
+            pre_pos = await ad.query_positions()
+            notes.append(f"  {v.value}: pre balances={pre_bals} positions={pre_pos}")
+            ask_touch = top_touch(Side.BUY, mid, tops.get(v))
+            bid_touch = top_touch(Side.SELL, mid, tops.get(v))
+            buy_px = protective_ioc_price(ask_touch, sp["tick"], Side.BUY)
+            sell_px = protective_ioc_price(bid_touch, sp["tick"], Side.SELL)
+            qty = align_qty(q_usd / mid, sp["lot"], buy_px, min_base=sp["min_base"], min_quote=sp["min_quote"])
+            open_o = build_dummy_order(v, symbol, native, qty, buy_px, clock.now_ms(),
+                                       tif=TimeInForce.IOC, side=Side.BUY,
+                                       intent_id=f"p3-open-{v.value}")
+            oms_register_and_submit(oms, open_o.request, clock.now_ms())
+            await ad.submit_order(open_o)
+            q_open = await ad.query_order(open_o.client_order_id)
+            vs_open = q_open.found
+            oms_apply_query(oms, open_o.client_order_id, vs_open, clock.now_ms())
+            mid_pos = await ad.query_positions()
+            mid_qty = position_qty(mid_pos, native)
+            notes.append(f"  {v.value}: open IOC {qty}@{buy_px} query={vs_open} position_{native}={mid_qty}")
+            if vs_open is None or vs_open.status is not OrderStatus.FILLED or vs_open.filled_qty <= ZERO:
+                raise SmokeCheckError(f"{v.value}: open IOC did not fill (query={vs_open})")
+            if mid_qty == ZERO:
+                raise SmokeCheckError(f"{v.value}: open filled but {native} position is still 0")
+            if v is VenueId.LIGHTER:
+                await _print_lighter_fee_fields(ad, native, notes)
+            close_side = Side.SELL if mid_qty > ZERO else Side.BUY
+            close_px = sell_px if close_side is Side.SELL else buy_px
+            close_qty = mid_qty.copy_abs()
+            close_qty = align_qty(close_qty, sp["lot"], close_px, min_base=ZERO, min_quote=ZERO)
+            close_o = build_dummy_order(v, symbol, native, close_qty, close_px, clock.now_ms(),
+                                        tif=TimeInForce.IOC, side=close_side, reduce_only=True,
+                                        intent_id=f"p3-close-{v.value}")
+            oms_register_and_submit(oms, close_o.request, clock.now_ms())
+            await ad.submit_order(close_o)
+            q_close = await ad.query_order(close_o.client_order_id)
+            vs_close = q_close.found
+            oms_apply_query(oms, close_o.client_order_id, vs_close, clock.now_ms())
+            post_pos = await ad.query_positions()
+            post_bals = await ad.query_balances()
+            post_qty = position_qty(post_pos, native)
+            notes.append(f"  {v.value}: close reduce-only IOC {close_qty}@{close_px} query={vs_close} "
+                         f"position_{native}={post_qty} balances={post_bals}")
+            oms_open = oms.get(open_o.client_order_id)
+            oms_close = oms.get(close_o.client_order_id)
+            notes.append(f"  {v.value}: OMS open={None if oms_open is None else oms_open.status.value} "
+                         f"close={None if oms_close is None else oms_close.status.value}")
+            if post_qty != ZERO:
+                leftover_flatten.append(v.value)
+                # safety flatten
+                flat_side = Side.SELL if post_qty > ZERO else Side.BUY
+                flat_px = sell_px if flat_side is Side.SELL else buy_px
+                flat_qty = align_qty(post_qty.copy_abs(), sp["lot"], flat_px)
+                flat_o = build_dummy_order(v, symbol, native, flat_qty, flat_px, clock.now_ms(),
+                                           tif=TimeInForce.IOC, side=flat_side, reduce_only=True,
+                                           intent_id=f"p3-flatten-{v.value}")
+                try:
+                    await ad.submit_order(flat_o)
+                    fq = await ad.query_order(flat_o.client_order_id)
+                    fp = position_qty(await ad.query_positions(), native)
+                    notes.append(f"  {v.value}: safety flatten {flat_qty}@{flat_px} query={fq.found} "
+                                 f"position_{native}={fp}")
+                except Exception as exc:  # noqa: BLE001
+                    notes.append(f"  {v.value}: safety flatten failed ({type(exc).__name__}: {exc})")
+                raise SmokeCheckError(f"{v.value}: final {native} position {post_qty} is not 0")
+            # no leftover working order for this pair
+            for snap in (oms_open, oms_close):
+                if snap is not None and is_open_venue_status(snap.status):
+                    raise SmokeCheckError(f"{v.value}: OMS still has a working order {snap.client_order_id}")
+            for cid in (open_o.client_order_id, close_o.client_order_id):
+                qf = await ad.query_order(cid)
+                if qf.found is not None and is_open_venue_status(qf.found.status):
+                    raise SmokeCheckError(f"{v.value}: venue still has a working order {cid}: {qf.found}")
+        notes.append("phase 3: both venues flat, no leftover working orders.")
+        return notes
+    finally:
+        if leftover_flatten:
+            notes.append(f"  safety flatten was attempted for: {', '.join(leftover_flatten)}")
 
 
 async def phase2_place(adapters: Mapping[VenueId, Any], symbol: str, natives: Mapping[VenueId, str],
@@ -243,10 +643,8 @@ def overlay_arcus_specs(doc: dict[str, Any], markets_body: Mapping[str, Any], sy
 
 
 def phase3_note() -> list[str]:
-    return ["phase 3 (dry-run): DecisionLoop + OMS reconciliation is a LIVE step. In --dry-run-sign we only confirm "
-            "the shared DecisionLoopConfig can be constructed (q_usd tiny, close_mode dual_taker) and that no "
-            "authenticated request is issued. Run without --dry-run-sign on green-poke-1 for the real 1-shot "
-            "Arcus ↔ Lighter open/close and the OMS vs exchange balance check."]
+    return ["phase 3 (dry-run): local IOC open/close signatures and 50 bps tick/lot alignment only; "
+            "zero network and no venue asserts. Live --phase 3 runs the $20 open/close + OMS + fee print."]
 
 
 def _run(coro: Any) -> Any:
@@ -272,7 +670,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run-sign", action="store_true",
                     help="local signature + EnvironmentGuard only; zero network")
     ap.add_argument("--test-dms-kill", action="store_true",
-                    help="after phase 2, stop renewing and wait (window+5s, per venue) for venue-side auto-cancel")
+                    help="E2E venue-side auto-cancel: far post-only (no immediate cancel), arm DMS, "
+                         "staged wait (window+5s), assert CANCELED and filled_qty==0, then disarm")
     ap.add_argument("--phase", default="all", choices=("all", "1", "2", "3"))
     ap.add_argument("--config", default=str(DEFAULT_CONFIG))
     ap.add_argument("--fetch-public-books", action="store_true",
@@ -428,6 +827,7 @@ def main(argv: list[str] | None = None) -> int:
     # Per-venue TESTNET mids and book specs. Never use a hardcoded mainnet mid / market_id.
     mids: dict[VenueId, Decimal] = {}
     book_specs: dict[VenueId, dict[str, Decimal]] = {}
+    tops: dict[VenueId, tuple[Decimal | None, Decimal | None]] = {}
     l_mid: Decimal | None = None
     if details_body is not None:
         l_specs = parse_order_book_details(details_body)
@@ -447,6 +847,7 @@ def main(argv: list[str] | None = None) -> int:
                         + f"/api/v1/orderBookOrders?market_id={l_spec.market_id}&limit=1")
             try:
                 top = parse_order_book_top(fetch_public_json(book_url, guard=guard))
+                tops[VenueId.LIGHTER] = top
                 book_mid = mid_from_top(*top)
                 if book_mid is not None:
                     l_mid = book_mid
@@ -455,6 +856,7 @@ def main(argv: list[str] | None = None) -> int:
                 notes.append(f"Lighter orderBookOrders unavailable ({type(exc).__name__}); using mark_price={l_mid}")
         elif not fetch_books and DEFAULT_LIGHTER_BOOK_FIXTURE.is_file() and args.symbol == "BTC":
             top = parse_order_book_top(dec_loads(DEFAULT_LIGHTER_BOOK_FIXTURE.read_text()))
+            tops[VenueId.LIGHTER] = top
             book_mid = mid_from_top(*top)
             if book_mid is not None:
                 l_mid = book_mid
@@ -509,6 +911,10 @@ def main(argv: list[str] | None = None) -> int:
             bbo = dec_loads(Path(args.arcus_bbo_fixture).read_text())
             mid_a = parse_bbo_mid(bbo)
             mids[VenueId.ARCUS] = mid_a
+            try:
+                tops[VenueId.ARCUS] = (Decimal(str(bbo["bestBid"]["price"])), Decimal(str(bbo["bestAsk"]["price"])))
+            except (KeyError, TypeError, ValueError):
+                pass
             notes.append(f"Arcus testnet fixture BBO mid={mid_a} (sanitized official shape; not a mainnet book)")
         if listing_a is not None:
             book_specs[VenueId.ARCUS] = book_spec(listing_a, min_base=min_base_a)
@@ -531,50 +937,30 @@ def main(argv: list[str] | None = None) -> int:
                     poss = await ad.query_positions()
                     ack = await ad.set_dead_man_switch(clock.now_ms() + windows[v])
                     notes.append(f"  {v.value}: balances={bals} positions={poss} dms={ack}")
-            if "2" in phases:
+            if "2" in phases and not args.test_dms_kill:
                 notes.extend(await phase2_place(adapters, args.symbol, natives, q_usd, mids, book_specs, now,
                                                 dry=False))
             if args.test_dms_kill:
-                notes.append("--test-dms-kill: wait is derived from each venue window + "
-                             f"{DMS_KILL_MARGIN_MS} ms margin (NOT a hard 65 s):")
-                for v, w in windows.items():
-                    wait = dms_wait_ms(w)
-                    notes.append(f"  {v.value}: window_ms={w} wait_ms={wait} ({(wait + 999) // 1000} s)")
-                wait = max(dms_wait_ms(w) for w in windows.values())
-                notes.append(f"  live: stop renewing, wait {wait} ms, then query to confirm venue-side cancel-all.")
-                await asyncio.sleep((wait + 999) // 1000)
-                for v, ad in adapters.items():
-                    bals = await ad.query_balances()
-                    poss = await ad.query_positions()
-                    notes.append(f"  after DMS wait {v.value}: balances={bals} positions={poss}")
+                notes.extend(await run_dms_kill(adapters, args.symbol, natives, q_usd, mids, book_specs,
+                                                windows, clock, dry=False))
             if "3" in phases:
-                for v, ad in adapters.items():
-                    bals = await ad.query_balances()
-                    poss = await ad.query_positions()
-                    notes.append(f"  phase 3 {v.value}: balances={bals} positions={poss}")
-                notes.append("phase 3 live: OMS reconciliation should call query_order on each client_order_id "
-                             "(Lighter accountActiveOrders / accountInactiveOrders).")
-                notes.extend(await phase2_place(adapters, args.symbol, natives, q_usd, mids, book_specs, now,
-                                                dry=False, phase="3"))
+                notes.extend(await run_phase3_roundtrip(adapters, args.symbol, natives, q_usd, mids, book_specs,
+                                                        tops, clock, dry=False))
         finally:
             await _aclose_all()
 
     if dry:
         if "1" in phases:
             notes += phase1_dry(adapters, windows, now)
-        if "2" in phases:
+        if "2" in phases and not args.test_dms_kill:
             notes += _run(phase2_place(adapters, args.symbol, natives, q_usd, mids, book_specs, now, dry=True))
         if args.test_dms_kill:
-            notes.append("--test-dms-kill: wait is derived from each venue window + "
-                         f"{DMS_KILL_MARGIN_MS} ms margin (NOT a hard 65 s):")
-            for v, w in windows.items():
-                wait = dms_wait_ms(w)
-                notes.append(f"  {v.value}: window_ms={w} wait_ms={wait} ({(wait + 999) // 1000} s)")
-            notes.append("  dry-run: not sleeping and not reconnecting (zero network).")
+            notes += _run(run_dms_kill(adapters, args.symbol, natives, q_usd, mids, book_specs,
+                                       windows, clock, dry=True))
         if "3" in phases:
             notes += phase3_note()
-            notes.append("phase 3 dry-run: far-touch tick/lot alignment is the same helper as phase 2 "
-                         "(buy floor, sell ceil, qty bumped by whole lots to mins).")
+            notes += _run(run_phase3_roundtrip(adapters, args.symbol, natives, q_usd, mids, book_specs,
+                                               tops, clock, dry=True))
     else:
         try:
             asyncio.run(_run_live())
@@ -583,6 +969,11 @@ def main(argv: list[str] | None = None) -> int:
             for line in notes:
                 print(line)
             return 2
+        except SmokeCheckError as exc:
+            notes.append(f"smoke check failed: {exc}")
+            for line in notes:
+                print(line)
+            return 1
 
     for line in notes:
         print(line)

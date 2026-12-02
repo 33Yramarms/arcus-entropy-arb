@@ -240,5 +240,9 @@ uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC -
 uv run python scripts/run_testnet_smoke.py --venues arcus,lighter --symbol BTC --q-usd 20 --phase all --test-dms-kill
 ```
 
-`--test-dms-kill` wait is still **window + 5 s** (Arcus/HL default 65 s, Lighter default 365 s), not a hard 65 s on Lighter.
-`--dry-run-sign` does not load `.env`.
+`--test-dms-kill` is a real venue-side auto-cancel E2E (far post-only, no immediate cancel; arm once;
+staged wait of **window + 5 s** — Arcus/HL 65 s then Lighter 365 s; assert `CANCELED` and `filled_qty == 0`;
+fallback `cancel_order` and `set_dead_man_switch(None)` in `finally`). `--phase 3` is a real per-venue
+`$20` IOC open / reduce-only IOC close (50 bps protective limit, tick/lot aligned) with OMS updates,
+flat-position asserts, a safety flatten if anything remains, and a sanitized Lighter fee-field print
+(no hardcoded fee scale). `--dry-run-sign` does not load `.env`, does not sleep, and does not send a live order.

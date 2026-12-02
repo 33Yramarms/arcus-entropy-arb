@@ -27,6 +27,14 @@ _CANCELED_STATUSES = frozenset({
 _EXPIRED_STATUSES = frozenset({"canceled-expired"})
 _FILLED_STATUSES = frozenset({"filled"})
 
+# Official Trade.taker_fee / maker_fee are int32 *rates* in millionths (parts per
+# million). Official Order.integrator_*_fee prose: "Fee rate in millionths
+# (100 = 1 bp)." Empirically verified 2026-12-02 on Lighter RH testnet: two BTC
+# taker fills with usd_amount 19.620480 and 19.614738, taker_fee=350 each, plus
+# ask_account_pnl=-0.005742, moved USDC 500.000000 → 499.980525. See
+# docs_snapshot/SPRINT5C5_LIGHTER_FEE_SCALE_AND_POLL_20261202.md.
+LIGHTER_TRADE_FEE_RATE_DIVISOR = Decimal(1_000_000)
+
 
 def _as_mapping(body: Any, what: str) -> Mapping[str, Any]:
     if not isinstance(body, Mapping):
@@ -238,9 +246,53 @@ def find_order(body: Any, client_order_id: str) -> VenueOrderState | None:
     return None
 
 
+def _account_matches(row: Mapping[str, Any], account_index: int, key: str) -> bool:
+    raw = row.get(key)
+    return raw == account_index or (raw is not None and str(raw) == str(account_index))
+
+
+def our_trade_is_maker(row: Mapping[str, Any], account_index: int | None) -> bool:
+    """Whether the queried account was the maker on this official ``Trade``.
+
+    Official ``is_maker_ask`` is a boolean: True iff the *ask* was the maker.
+    Combined with ``ask_account_id`` / ``bid_account_id``:
+
+    * we are the ask → ``is_maker = bool(is_maker_ask)``
+    * we are the bid → ``is_maker = not bool(is_maker_ask)``
+
+    If ``account_index`` is omitted, or matches neither side, maker/taker is
+    **ambiguous**. This helper then returns False (treated as taker, matching
+    the historic default). Callers that need to distinguish "known taker"
+    from "unknown" should check the account ids themselves. Self-trade
+    (same account on both sides) is resolved as the ask side first.
+    """
+    if account_index is None:
+        return False
+    if _account_matches(row, account_index, "ask_account_id"):
+        return bool(row.get("is_maker_ask"))
+    if _account_matches(row, account_index, "bid_account_id"):
+        return not bool(row.get("is_maker_ask"))
+    return False
+
+
+def trade_fee_usd(usd_amount: Any, raw_fee: Any) -> Decimal:
+    """``fee_usd = Decimal(usd_amount) * Decimal(raw_fee) / Decimal(1_000_000)``.
+
+    ``raw_fee`` is official ``maker_fee`` or ``taker_fee`` (int32 rate in
+    millionths). Empty / ``None`` ``usd_amount`` or ``raw_fee`` yields ``0``.
+    """
+    if usd_amount in (None, "") or raw_fee in (None, ""):
+        return ZERO
+    return (_dec(usd_amount, "usd_amount") * _dec(raw_fee, "raw_fee")
+            / LIGHTER_TRADE_FEE_RATE_DIVISOR)
+
+
 def parse_trades(body: Any, *, account_index: int | None = None) -> tuple[FillReport, ...]:
-    """Parse official ``Trades.trades[]``. Fee scale of integer ``taker_fee``/``maker_fee`` is
-    # TODO: VERIFY_FROM_DOCS — FillReport.fee_usd is Decimal 0; raw ints stay in no field (not used as qty/px).
+    """Parse official ``Trades.trades[]``.
+
+    ``FillReport.fee_usd`` uses the verified millionths-rate formula
+    (:func:`trade_fee_usd`) on ``maker_fee`` if :func:`our_trade_is_maker`
+    else ``taker_fee``. See the 5C5 snapshot for the RH testnet evidence.
     """
     doc = _as_mapping(body, "trades")
     rows = doc.get("trades") or []
@@ -255,14 +307,12 @@ def parse_trades(body: Any, *, account_index: int | None = None) -> tuple[FillRe
             continue
         # Which side is "ours" when account_index is known: official ask_account_id / bid_account_id.
         cid = None
-        is_maker = False
+        is_maker = our_trade_is_maker(row, account_index)
         if account_index is not None:
-            if row.get("ask_account_id") == account_index or str(row.get("ask_account_id")) == str(account_index):
+            if _account_matches(row, account_index, "ask_account_id"):
                 cid = row.get("ask_client_id_str") or row.get("ask_client_id")
-                is_maker = bool(row.get("is_maker_ask"))
-            elif row.get("bid_account_id") == account_index or str(row.get("bid_account_id")) == str(account_index):
+            elif _account_matches(row, account_index, "bid_account_id"):
                 cid = row.get("bid_client_id_str") or row.get("bid_client_id")
-                is_maker = not bool(row.get("is_maker_ask"))
         if cid is None:
             cid = row.get("ask_client_id_str") or row.get("bid_client_id_str") or row.get("ask_client_id") or row.get("bid_client_id") or tid
         ts = 0
@@ -270,11 +320,12 @@ def parse_trades(body: Any, *, account_index: int | None = None) -> tuple[FillRe
             ts = _int(row["timestamp"], "timestamp")
         elif row.get("transaction_time") is not None:
             ts = _int(row["transaction_time"], "transaction_time")
+        raw_fee = row.get("maker_fee") if is_maker else row.get("taker_fee")
         out.append(FillReport(
             VenueId.LIGHTER, str(tid), str(cid),
             _dec(row.get("size", "0"), "size"),
             _dec(row.get("price", "0"), "price"),
-            ZERO,  # fee_usd; TODO: VERIFY_FROM_DOCS Trade.taker_fee integer scale
+            trade_fee_usd(row.get("usd_amount"), raw_fee),
             "maker" if is_maker else "taker",
             ts,
         ))
@@ -358,11 +409,12 @@ def mid_from_top(best_bid: Decimal | None, best_ask: Decimal | None) -> Decimal 
 
 
 def trade_fee_scale_candidates(size: Decimal, price: Decimal, taker_fee: Any, maker_fee: Any) -> tuple[dict[str, Any], ...]:
-    """Candidate interpretations of official int32 ``taker_fee`` / ``maker_fee``.
+    """Diagnostic table of official int32 ``taker_fee`` / ``maker_fee`` under common divisors.
 
-    The unit is not in the official extract (# TODO: VERIFY_FROM_DOCS). This helper
-    does not pick a scale; it only reports raw values and implied bps of notional
-    under common integer divisors.
+    The live fill formula (Sprint 5C5) is the 1_000_000 (millionths-rate) row:
+    ``fee_usd = usd_amount * raw_fee / 1_000_000``. This helper does not pick a
+    scale; it remains for smoke diagnostics. Implied bps here divide by
+    ``size * price``, not official ``usd_amount``.
     """
     notional = size * price
     raw_t = _dec(taker_fee, "taker_fee", default=ZERO)
@@ -410,7 +462,8 @@ def parse_next_nonce(body: Any) -> int | None:
         return None
 
 
-__all__ = ["LighterMarketSpec", "find_order", "is_canceled_expired_status", "is_dms_canceled_unfilled", "map_order_status", "market_spec_for_symbol",
-           "LIGHTER_COLLATERAL_ASSET", "mid_from_top", "parse_account", "parse_balances", "parse_next_nonce", "parse_order",
+__all__ = ["LighterMarketSpec", "LIGHTER_TRADE_FEE_RATE_DIVISOR", "find_order", "is_canceled_expired_status",
+           "is_dms_canceled_unfilled", "map_order_status", "market_spec_for_symbol",
+           "LIGHTER_COLLATERAL_ASSET", "mid_from_top", "our_trade_is_maker", "parse_account", "parse_balances", "parse_next_nonce", "parse_order",
            "parse_order_book_details", "parse_order_book_top", "parse_orders", "parse_positions",
-           "parse_trades", "raw_trade_fee_fields", "trade_fee_scale_candidates"]
+           "parse_trades", "raw_trade_fee_fields", "trade_fee_scale_candidates", "trade_fee_usd"]

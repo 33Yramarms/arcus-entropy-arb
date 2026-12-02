@@ -585,9 +585,9 @@ def test_dms_accepts_canceled_expired_unfilled(tmp_path: Path, monkeypatch: pyte
     assert fake.disarmed and fake.canceled == []
 
 
-def test_dms_post_window_poll_waits_30s_for_canceled_expired(
+def test_dms_post_window_poll_waits_90s_for_canceled_expired(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """8s post-window poll would miss a cancel that lands at +8.5s; 30s accepts it."""
+    """A cancel that lands 60s after the post-window poll starts misses 30s and fits 90s."""
     from decimal import Decimal
     from trader_core.clock import FakeClock
     from trader_core.exec_base import DeadManAck
@@ -599,10 +599,11 @@ def test_dms_post_window_poll_waits_30s_for_canceled_expired(
     m = _mod()
     clock = FakeClock(T0)
     D = Decimal
-    assert m.DMS_POST_WINDOW_POLL_TIMEOUT_MS == 30_000
+    assert m.DMS_POST_WINDOW_POLL_TIMEOUT_MS == 90_000
     assert m.POLL_TIMEOUT_MS == 8_000
-    # Cancel becomes visible 8.5s after the post-window poll starts (wait_ms = window+5s).
-    lag_after_wait_ms = 8_500
+    assert m.PHASE3_ORDER_POLL_TIMEOUT_MS == 20_000
+    # ~60s background scan (inside the 90s cap; would have missed the 30s cap).
+    lag_after_wait_ms = 60_000
 
     class Fake:
         def __init__(self) -> None:
@@ -618,7 +619,7 @@ def test_dms_post_window_poll_waits_30s_for_canceled_expired(
 
         async def query_order(self, cid: str):
             vs = self.orders.get(cid)
-            # post-place poll runs before the window; only flip after wait + 8.5s
+            # post-place poll runs before the window; only flip after wait + lag
             visible_at = T0 + m.dms_wait_ms(60_000) + lag_after_wait_ms
             if (vs is not None and vs.status is OrderStatus.ACKED and clock.now_ms() >= visible_at):
                 vs = VenueOrderState(cid, OrderStatus.EXPIRED, D(0), (), None, "canceled-expired")
@@ -654,7 +655,7 @@ def test_dms_post_window_poll_waits_30s_for_canceled_expired(
     ))
     text = "\n".join(notes)
     assert "canceled-expired" in text and fake.canceled == []
-    # window+5s + 8.5s of post-window polling
+    # window+5s + 60s of post-window polling
     assert clock.now_ms() == T0 + 65_000 + lag_after_wait_ms
 
 
@@ -748,3 +749,66 @@ def test_dry_run_sign_reports_default_slippage_bps(
     assert rc == 0
     out = capsys.readouterr().out
     assert "slippage_bps=50" in out and "ok" in out
+
+
+
+def test_phase3_order_poll_waits_20s_for_terminal_fill(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Close/open FILLED landing at +10s misses the 8s place poll and fits the 20s Phase 3 cap."""
+    from decimal import Decimal
+    from trader_core.clock import FakeClock
+    from trader_core.exec_base import VenueBalance, VenuePosition
+    from trader_core.models import Side, VenueId
+    from trader_core.oms import OrderStatus, QueryResult, VenueOrderState
+    from conftest import T0
+
+    _isolate_env(monkeypatch, tmp_path)
+    m = _mod()
+    clock = FakeClock(T0)
+    D = Decimal
+    lag_ms = 10_000
+
+    class Fake:
+        def __init__(self, venue: VenueId, native: str) -> None:
+            self.venue, self.native = venue, native
+            self.orders: dict = {}
+            self.visible_at: dict[str, int] = {}
+            self.pos = D(0)
+
+        async def submit_order(self, order):
+            if order.request.reduce_only:
+                self.pos = D(0)
+            else:
+                self.pos = order.request.qty if order.request.side is Side.BUY else -order.request.qty
+            self.orders[order.client_order_id] = VenueOrderState(
+                order.client_order_id, OrderStatus.FILLED, order.request.qty, (), None, "filled")
+            self.visible_at[order.client_order_id] = clock.now_ms() + lag_ms
+
+        async def query_order(self, cid: str):
+            vs = self.orders.get(cid)
+            if vs is None or clock.now_ms() < self.visible_at.get(cid, 0):
+                return QueryResult(found=None)
+            return QueryResult(found=vs)
+
+        async def query_positions(self):
+            return (VenuePosition(self.venue, self.native, self.pos, D("60000") if self.pos else None),)
+
+        async def query_balances(self):
+            return (VenueBalance(self.venue, "USDC", D("500"), D("500")),)
+
+        async def query_account_trades(self, **kw):
+            return {"code": 200, "trades": []}
+
+    async def advance(ms: int) -> None:
+        clock.advance(ms)
+
+    fakes = {VenueId.LIGHTER: Fake(VenueId.LIGHTER, "BTC")}
+    specs = {VenueId.LIGHTER: {"tick": D("0.1"), "lot": D("0.0001"), "min_base": D(0), "min_quote": D(0)}}
+    notes = asyncio.run(m.run_phase3_roundtrip(
+        fakes, "BTC", {VenueId.LIGHTER: "BTC"}, D("20"), {VenueId.LIGHTER: D("60000")},
+        specs, {}, clock, dry=False, sleep_ms=advance,
+    ))
+    assert "both venues flat" in "\n".join(notes)
+    assert fakes[VenueId.LIGHTER].pos == 0
+    # two terminal order polls (open + close), each 10s of lag
+    assert clock.now_ms() >= T0 + 2 * lag_ms

@@ -1,0 +1,52 @@
+{
+  "code": 200,
+  "note": "Sanitized Sprint 5C5 fixture. Account indices and trade_ids are placeholders (the operator message concatenated trade_id with usd_amount and was not clearly parseable). usd_amount, taker_fee=350, ask_account_pnl=-0.005742, and the USDC 500.000000 \u2192 499.980525 debit are the reported live values. size and price were not in the message; placeholders exist only so FillReport can be constructed. fee_usd uses usd_amount, not size*price. No real account index or address.",
+  "our_account_index": 1001,
+  "counterparty_account_index": 2002,
+  "observed_usdc_before": "500.000000",
+  "observed_usdc_after": "499.980525",
+  "trades": [
+    {
+      "trade_id": 9000000000000000001,
+      "trade_id_str": "9000000000000000001",
+      "type": "trade",
+      "market_id": 4096,
+      "market_symbol": "BTC",
+      "size": "1",
+      "price": "1",
+      "usd_amount": "19.620480",
+      "ask_account_id": 2002,
+      "bid_account_id": 1001,
+      "is_maker_ask": true,
+      "taker_fee": 350,
+      "ask_client_id": 0,
+      "ask_client_id_str": "0",
+      "bid_client_id": 11,
+      "bid_client_id_str": "11",
+      "ask_account_pnl": "0",
+      "bid_account_pnl": "0",
+      "timestamp": 1764633600
+    },
+    {
+      "trade_id": 9000000000000000002,
+      "trade_id_str": "9000000000000000002",
+      "type": "trade",
+      "market_id": 4096,
+      "market_symbol": "BTC",
+      "size": "1",
+      "price": "1",
+      "usd_amount": "19.614738",
+      "ask_account_id": 1001,
+      "bid_account_id": 2002,
+      "is_maker_ask": false,
+      "taker_fee": 350,
+      "ask_client_id": 12,
+      "ask_client_id_str": "12",
+      "bid_client_id": 0,
+      "bid_client_id_str": "0",
+      "ask_account_pnl": "-0.005742",
+      "bid_account_pnl": "0",
+      "timestamp": 1764633610
+    }
+  ]
+}

@@ -36,6 +36,13 @@ TESTNET_WS = "wss://api.testnet.arcus.xyz/v1/ws"
 TIF_WIRE = {TimeInForce.GTT: (0, "GTT"), TimeInForce.FOK: (1, "FOK"),
             TimeInForce.IOC: (2, "IOC"), TimeInForce.POST_ONLY: (3, "ALO")}
 REQUEST_TIMEOUT_S = 10
+# Official GET /v1/openOrders and GET /v1/orders (docs.arcus.xyz, openapi-2026.12.01):
+# default and maximum page size are both 1000. There is no clientId query filter.
+# Page backwards with inclusive `to` (createdAt on openOrders, updatedAt on /v1/orders,
+# epoch microseconds). Cap pages so a deep book cannot loop forever.
+ARCUS_ORDERS_PAGE_LIMIT = 1000
+ARCUS_ORDERS_MAX_PAGES = 10
+ARCUS_TIME_BOUND_MIN = 100_000_000_000_000  # official minimum for from/to (1e14 µs)
 
 
 def _canonical_json(obj: Mapping[str, Any]) -> str:
@@ -237,21 +244,66 @@ class ArcusExecution:
         await self._request("POST", "/v1/cancelOrder", body=body, headers=self._headers(ts, sig),
                             params={"address": self.address})
 
+    def _order_query_params(self, *, to_bound: int | None = None) -> dict[str, str]:
+        params = {
+            "address": self.address,
+            "accountIndex": str(self.account_index),
+            "limit": str(ARCUS_ORDERS_PAGE_LIMIT),
+        }
+        if to_bound is not None:
+            params["to"] = str(to_bound)
+        return params
+
+    async def _collect_orders_by_client_id(self, path: str, client_order_id: str, *,
+                                           page_field: str) -> list[dict[str, Any]]:
+        """Page an official public list endpoint, matching ``clientId`` locally.
+
+        Official OpenAPI has no ``clientId`` filter on ``GET /v1/openOrders`` or
+        ``GET /v1/orders``. Bounds are inclusive, so pages overlap — dedupe by
+        ``orderId`` as the docs require.
+        """
+        headers = {"X-API-Key": self._api_key}
+        matches: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        to_bound: int | None = None
+        for _ in range(ARCUS_ORDERS_MAX_PAGES):
+            data = await self._request("GET", path, params=self._order_query_params(to_bound=to_bound),
+                                       headers=headers)
+            rows = _order_rows(data)
+            for row in rows:
+                oid = row.get("orderId")
+                if oid is not None:
+                    key = str(oid)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                if row.get("clientId") == client_order_id:
+                    matches.append(row)
+            if len(rows) < ARCUS_ORDERS_PAGE_LIMIT:
+                break
+            oldest = _oldest_time(rows, page_field)
+            if oldest is None or (to_bound is not None and oldest >= to_bound):
+                break
+            to_bound = oldest
+        return matches
+
     async def query_order(self, client_order_id: str) -> QueryResult:
+        """Look up an order by OMS ``clientId``.
+
+        Try official ``GET /v1/openOrders`` first (working orders). If no match,
+        fall back to official ``GET /v1/orders?address=...`` (history, including
+        CANCELED / FILLED). Several rows may share a reused ``clientId``: pick
+        the one with the greatest ``sequenceNumber``, then ``updatedAt``.
+        """
         if self.dry_run:
             return QueryResult(found=None)
-        data = await self._request("GET", "/v1/openOrders", params={"address": self.address},
-                                   headers={"X-API-Key": self._api_key})
-        found = None
-        rows = data.get("orders", data) if isinstance(data, dict) else data
-        if isinstance(rows, list):
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                if row.get("clientId") == client_order_id:
-                    found = _arcus_order_state(client_order_id, row)
-                    break
-        return QueryResult(found=found)
+        matches = await self._collect_orders_by_client_id(
+            "/v1/openOrders", client_order_id, page_field="createdAt")
+        if not matches:
+            matches = await self._collect_orders_by_client_id(
+                "/v1/orders", client_order_id, page_field="updatedAt")
+        row = _pick_latest_client_id(matches)
+        return QueryResult(found=None if row is None else _arcus_order_state(client_order_id, row))
 
     async def poll_events(self, now_ms: int) -> list[ExchangeEvent]:
         ev, self._events = self._events, []
@@ -309,14 +361,61 @@ class ArcusExecution:
             self._session = None
 
 
+def _order_rows(data: Any) -> list[dict[str, Any]]:
+    rows = data.get("orders", data) if isinstance(data, dict) else data
+    if isinstance(rows, list):
+        return [r for r in rows if isinstance(r, dict)]
+    return []
+
+
+def _row_int(row: Mapping[str, Any], key: str) -> int | None:
+    raw = row.get(key)
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _oldest_time(rows: list[Mapping[str, Any]], field: str) -> int | None:
+    vals = [v for v in (_row_int(r, field) for r in rows) if v is not None and v >= ARCUS_TIME_BOUND_MIN]
+    return min(vals) if vals else None
+
+
+def _pick_latest_client_id(rows: list[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Among already-matched rows, pick max sequenceNumber then updatedAt."""
+    if not rows:
+        return None
+    def _key(row: Mapping[str, Any]) -> tuple[int, int]:
+        seq = _row_int(row, "sequenceNumber")
+        upd = _row_int(row, "updatedAt")
+        return (-1 if seq is None else seq, -1 if upd is None else upd)
+    return max(rows, key=_key)  # type: ignore[arg-type]
+
+
+def _arcus_filled_qty(row: Mapping[str, Any]) -> Decimal:
+    # Official schema field is filledSize (originalSize − remainingSize). filledQty is
+    # not in the official OpenAPI; accepted only if a body still carries it.
+    if row.get("filledSize") not in (None, ""):
+        return Decimal(str(row["filledSize"]))
+    if row.get("filledQty") not in (None, ""):
+        return Decimal(str(row["filledQty"]))
+    if row.get("originalSize") not in (None, "") and row.get("remainingSize") not in (None, ""):
+        return Decimal(str(row["originalSize"])) - Decimal(str(row["remainingSize"]))
+    return ZERO
+
+
 def _arcus_order_state(cid: str, row: Mapping[str, Any]) -> VenueOrderState:
     raw = str(row.get("status", "")).upper()
-    status = {"OPEN": OrderStatus.ACKED, "PARTIALLY_FILLED": OrderStatus.PARTIALLY_FILLED,
+    status = {"OPEN": OrderStatus.ACKED, "UNTRIGGERED": OrderStatus.ACKED,
+              "PARTIALLY_FILLED": OrderStatus.PARTIALLY_FILLED,
               "FILLED": OrderStatus.FILLED, "CANCELED": OrderStatus.CANCELED, "CANCELLED": OrderStatus.CANCELED,
-              "REJECTED": OrderStatus.REJECTED}.get(raw, OrderStatus.ACKED)
-    filled = Decimal(str(row["filledQty"])) if "filledQty" in row else ZERO
-    # filledQty field name: TODO: VERIFY_FROM_DOCS if a snapshot uses a different key; we only read this key if present
-    return VenueOrderState(cid, status, filled, (), exchange_order_id=row.get("orderId"), reason=raw)
+              "REJECTED": OrderStatus.REJECTED,
+              "LIQUIDATED": OrderStatus.CANCELED, "ADL": OrderStatus.CANCELED}.get(raw, OrderStatus.ACKED)
+    filled = _arcus_filled_qty(row)
+    oid = row.get("orderId")
+    return VenueOrderState(cid, status, filled, (), exchange_order_id=None if oid is None else str(oid), reason=raw)
 
 
 def _parse_arcus_ws(frame: Mapping[str, Any]) -> list[ExchangeEvent]:

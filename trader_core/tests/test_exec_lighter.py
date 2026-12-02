@@ -525,3 +525,102 @@ def test_dual_key_mode_keeps_independent_nonce_locks() -> None:
     assert names == ["sign_create_order", "sign_cancel_all_orders", "sign_create_order"]
     assert nonces == [0, 0, 1]  # DMS starts at 0 independently of trade
     assert [args["api_key_index"] for _, args in rec.calls] == [4, 5, 4]
+
+
+def test_query_order_maps_oms_id_to_client_order_index_and_stamps_caller_id() -> None:
+    ad = _exec()
+    ad.dry_run = False
+    order = _order(nonce=7, coi=42)
+    mid = ad._market(order)
+    ad.sign_create(order)
+    assert ad._client_order_map[order.client_order_id] == (42, mid)
+    assert ad._client_order_map["42"] == (42, mid)
+    seen: list[tuple[str, dict]] = []
+
+    async def fake_get(path: str, params: dict[str, str], *, headers: dict[str, str] | None = None):
+        seen.append((path, dict(params)))
+        if path.endswith("/nextNonce"):
+            return {"nonce": 8}
+        if path.endswith("/accountActiveOrders"):
+            assert params["account_index"] == "3"
+            assert params["market_id"] == str(mid)
+            return {"code": 200, "orders": [{
+                "order_index": 9, "client_order_index": 42, "order_id": "ord-9",
+                "client_order_id": "42", "initial_base_amount": "0.001",
+                "remaining_base_amount": "0.001", "filled_base_amount": "0",
+                "price": "60000.0", "status": "open",
+            }]}
+        raise AssertionError(path)
+
+    ad._get = fake_get  # type: ignore[method-assign]
+    result = asyncio.run(ad.query_order(order.client_order_id))
+    assert result.found is not None
+    assert result.found.client_order_id == order.client_order_id  # caller OMS id, not "42"
+    assert order.client_order_id.startswith("lt")
+    assert result.found.status.name == "ACKED"
+    assert all(not p.endswith("/accountInactiveOrders") for p, _ in seen)
+
+
+def test_query_order_accepts_decimal_int_string_and_sends_required_inactive_limit() -> None:
+    ad = _exec()
+    ad.dry_run = False
+    seen: list[tuple[str, dict]] = []
+
+    async def fake_get(path: str, params: dict[str, str], *, headers: dict[str, str] | None = None):
+        seen.append((path, dict(params)))
+        if path.endswith("/nextNonce"):
+            return {"nonce": 11}
+        if path.endswith("/accountActiveOrders"):
+            return {"code": 200, "orders": []}
+        if path.endswith("/accountInactiveOrders"):
+            assert params["account_index"] == "3"
+            assert params["limit"] == "100"
+            assert "market_id" in params
+            return {"code": 200, "orders": [{
+                "order_index": 9, "client_order_index": 42, "order_id": "ord-9",
+                "client_order_id": "42", "initial_base_amount": "0.001",
+                "remaining_base_amount": "0", "filled_base_amount": "0.001",
+                "price": "60000.0", "status": "filled",
+            }]}
+        raise AssertionError(path)
+
+    ad._get = fake_get  # type: ignore[method-assign]
+    result = asyncio.run(ad.query_order("42"))
+    assert result.found is not None
+    assert result.found.client_order_id == "42"
+    assert result.found.status.name == "FILLED"
+    assert any(p.endswith("/accountInactiveOrders") for p, _ in seen)
+
+
+def test_query_order_unknown_oms_id_searches_all_markets_then_registered() -> None:
+    from trader_core.exec_lighter import LIGHTER_ALL_MARKETS_MARKET_ID
+
+    ad = _exec()
+    ad.dry_run = False
+    listing = ad.registry.listing(VenueId.LIGHTER, "BTC")
+    assert listing is not None and listing.market_id is not None
+    registered = listing.market_id
+    markets: list[str] = []
+
+    async def fake_get(path: str, params: dict[str, str], *, headers: dict[str, str] | None = None):
+        if path.endswith("/nextNonce"):
+            return {"nonce": 1}
+        if path.endswith("/accountActiveOrders"):
+            markets.append(params["market_id"])
+            if params["market_id"] == str(registered):
+                # Official Order.client_order_id is a string; match the unknown OMS id on that field.
+                return {"code": 200, "orders": [{
+                    "order_index": 1, "client_order_index": 99, "order_id": "ord-1",
+                    "client_order_id": "lt-unknown-hash", "initial_base_amount": "0.001",
+                    "remaining_base_amount": "0.001", "filled_base_amount": "0",
+                    "price": "60000.0", "status": "open",
+                }]}
+            return {"code": 200, "orders": []}
+        raise AssertionError(path)
+
+    ad._get = fake_get  # type: ignore[method-assign]
+    result = asyncio.run(ad.query_order("lt-unknown-hash"))
+    assert markets[0] == str(LIGHTER_ALL_MARKETS_MARKET_ID)
+    assert str(registered) in markets
+    assert result.found is not None
+    assert result.found.client_order_id == "lt-unknown-hash"

@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from trader_core.lighter_rest import (LIGHTER_COLLATERAL_ASSET, find_order, is_dms_canceled_unfilled,
-                                      map_order_status,
+from trader_core.lighter_rest import (LIGHTER_COLLATERAL_ASSET, LIGHTER_TRADE_FEE_RATE_DIVISOR,
+                                      find_order, is_dms_canceled_unfilled, map_order_status,
+                                      our_trade_is_maker, trade_fee_usd,
                                       market_spec_for_symbol, mid_from_top, parse_balances, parse_next_nonce,
                                       parse_order_book_details, parse_order_book_top, parse_orders,
                                       parse_positions, parse_trades, trade_fee_scale_candidates)
@@ -81,9 +82,10 @@ def test_find_order_and_status_mapping() -> None:
     assert len(parse_orders(body)) == 3
 
 
-def test_parse_trades_size_price_are_decimals_fee_unscaled() -> None:
+def test_parse_trades_size_price_are_decimals_and_fee_uses_maker_rate() -> None:
     body = {"code": 200, "trades": [{
         "trade_id": 1, "trade_id_str": "1", "size": "0.001", "price": "60464.9",
+        "usd_amount": "60.4649",
         "ask_account_id": 3, "bid_account_id": 9, "is_maker_ask": True,
         "ask_client_id": 42, "ask_client_id_str": "42", "timestamp": 1000,
         "taker_fee": 50, "maker_fee": 10,
@@ -91,8 +93,13 @@ def test_parse_trades_size_price_are_decimals_fee_unscaled() -> None:
     fills = parse_trades(body, account_index=3)
     assert len(fills) == 1
     assert fills[0].qty == D("0.001") and fills[0].price == D("60464.9")
-    assert fills[0].fee_usd == D(0)  # integer scale is TODO: VERIFY_FROM_DOCS
+    # we are the ask and is_maker_ask=True → maker_fee=10, not taker_fee=50
+    assert fills[0].fee_usd == D("60.4649") * D(10) / D(1_000_000)
     assert fills[0].liquidity == "maker" and fills[0].client_order_id == "42"
+    # the bid account on the same print is the taker
+    taker = parse_trades(body, account_index=9)
+    assert taker[0].liquidity == "taker"
+    assert taker[0].fee_usd == D("60.4649") * D(50) / D(1_000_000)
 
 
 def test_next_nonce() -> None:
@@ -166,3 +173,57 @@ def test_canceled_expired_stays_expired_but_dms_accepts_unfilled() -> None:
     assert is_dms_canceled_unfilled(VenueOrderState("c", OrderStatus.EXPIRED, D(0), (), None, ""))
     open_ = VenueOrderState("c", OrderStatus.ACKED, D(0), (), None, "open")
     assert not is_dms_canceled_unfilled(open_)
+
+
+def test_trade_fee_usd_formula_and_empty_is_zero() -> None:
+    assert LIGHTER_TRADE_FEE_RATE_DIVISOR == D(1_000_000)
+    assert trade_fee_usd("19.620480", 350) == D("19.620480") * D(350) / D(1_000_000)
+    assert trade_fee_usd("19.620480", 350) == D("0.006867168")
+    assert trade_fee_usd("19.614738", "350") == D("0.0068651583")
+    assert trade_fee_usd(None, 350) == D(0)
+    assert trade_fee_usd("19.620480", None) == D(0)
+    assert trade_fee_usd("", 350) == D(0)
+    assert trade_fee_usd("19.620480", "") == D(0)
+    assert trade_fee_usd("19.620480", 0) == D(0)
+
+
+def test_parse_trades_empty_fee_is_zero_and_ambiguous_defaults_taker() -> None:
+    body = {"code": 200, "trades": [{
+        "trade_id": 2, "trade_id_str": "2", "size": "0.001", "price": "60000",
+        "usd_amount": "60",
+        "ask_account_id": 3, "bid_account_id": 9, "is_maker_ask": False,
+        "ask_client_id": 1, "bid_client_id": 2,
+        "taker_fee": None, "maker_fee": 10,
+    }]}
+    # we are the ask, is_maker_ask=False → taker, empty taker_fee → 0
+    fills = parse_trades(body, account_index=3)
+    assert fills[0].liquidity == "taker" and fills[0].fee_usd == D(0)
+    # account_index omitted: maker/taker is ambiguous; historic default is taker
+    amb = parse_trades(body)
+    assert amb[0].liquidity == "taker"
+    assert our_trade_is_maker(body["trades"][0], None) is False
+    assert our_trade_is_maker(body["trades"][0], 99) is False  # neither side
+
+
+def test_sanitized_rh_btc_fee_scale_fixture_reconciles_balance() -> None:
+    body = json.loads((FIXTURES / "lighter_rh_testnet_trades_btc_fee_scale_sanitized.json").read_text())
+    our = int(body["our_account_index"])
+    fills = parse_trades(body, account_index=our)
+    assert len(fills) == 2
+    assert all(f.liquidity == "taker" for f in fills)
+    assert fills[0].fee_usd == D("0.006867168")
+    assert fills[1].fee_usd == D("0.0068651583")
+    fee_sum = fills[0].fee_usd + fills[1].fee_usd
+    assert fee_sum == D("0.0137323263")
+    # Operator display rounded each fee to 8 dp; that sum is 0.01373233.
+    assert fee_sum.quantize(D("0.00000001")) == D("0.01373233")
+    pnl = D("0.005742")
+    reconstructed = fee_sum + pnl
+    assert reconstructed == D("0.0194743263")
+    debit = D(body["observed_usdc_before"]) - D(body["observed_usdc_after"])
+    assert debit == D("0.019475")
+    residual = debit - reconstructed
+    assert residual == D("0.0000006737")
+    # fee is taken from usd_amount, not the placeholder size*price (=1)
+    assert fills[0].qty == D(1) and fills[0].price == D(1)
+    assert fills[0].fee_usd != D("1") * D(350) / D(1_000_000)

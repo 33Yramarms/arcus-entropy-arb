@@ -21,7 +21,10 @@ are hard-denied). Credentials come from the environment or a local ``.env`` (nev
 ``--test-dms-kill`` wait is derived from each venue's configured switch window (plus a 5 s margin), NOT a
 hard-coded 65 s. Arcus/HL default window is 60 s (~65 s wait). Lighter's official minimum lead is 5 minutes,
 so a Lighter kill test waits ~365 s with the default 360 s window. A 65 s wait on Lighter would be a false
-negative (the order would still be live).
+negative (the order would still be live). Post-window DMS polling then waits up to 90 s (0.5 s interval)
+for CANCELED or canceled-expired (RH ~60 s background cancel scan + ~15 s read-API lag). Phase 3 order
+terminal-state polls wait up to 20 s so a filled Lighter close is not left SUBMITTING while the
+read index catches up. Post-place and position short polls stay at 8 s.
 
 ``--dry-run-sign`` without ``--fetch-public-books`` never opens a socket (RH Lighter and Arcus
 market_id / precision / mid come from bundled sanitized fixtures so we do not hard-code
@@ -64,8 +67,8 @@ from trader_core.exec_lighter import (INACTIVE_ORDERS_LIMIT, TESTNET_CHAIN_ID,  
                                       LighterExecution, LocalHttpLighterSigner, OfficialLighterSigner,
                                       OfficialSignerNotAvailable, RecordingSigner, fetch_public_json)
 from trader_core.lighter_rest import (is_dms_canceled_unfilled, market_spec_for_symbol, mid_from_top,  # noqa: E402
-                                      parse_order_book_details, parse_order_book_top, raw_trade_fee_fields,
-                                      trade_fee_scale_candidates)
+                                      parse_order_book_details, parse_order_book_top, parse_trades,
+                                      raw_trade_fee_fields)
 from trader_core.models import RiskDecision, Side, VenueId  # noqa: E402
 from trader_core.oms import (CURSOR_LIGHTER_COI, EventKind, ExchangeEvent, FillReport,  # noqa: E402
                              LIGHTER_MAX_CLIENT_ORDER_INDEX, LIGHTER_SAFE_ORDER_EXPIRY_PERIOD_MS,
@@ -82,11 +85,17 @@ DEFAULT_ARCUS_MARKETS_FIXTURE = ROOT / "tests" / "fixtures" / "arcus_testnet_mar
 DEFAULT_ARCUS_BBO_FIXTURE = ROOT / "tests" / "fixtures" / "arcus_testnet_bbo_BTC-USD_sanitized.json"
 DMS_KILL_MARGIN_MS = 5_000
 POLL_INTERVAL_MS = 500
+# Post-place (DMS OPEN) and position short polls. Not used for Phase 3 order
+# terminal-state waits (those use PHASE3_ORDER_POLL_TIMEOUT_MS).
 POLL_TIMEOUT_MS = 8_000
-# Post-window DMS poll: live RH transaction_time lagged the cancel by ~13s
-# (order 844424928870747, cancel +363s, read API +375.9s). 5s margin + 8s poll
-# ended 3s early; 30s covers that lag.
-DMS_POST_WINDOW_POLL_TIMEOUT_MS = 30_000
+# Post-window DMS poll: 5C4 raised 8s → 30s after a 13s transaction_time lag.
+# Live RH later showed a ~60s background cancel-scan cycle plus ~15s read-index
+# lag; 90s covers that (Sprint 5C5).
+DMS_POST_WINDOW_POLL_TIMEOUT_MS = 90_000
+# Phase 3 open / close / flatten order terminal-state poll. Split from
+# POLL_TIMEOUT_MS so a filled Lighter close is not left SUBMITTING when the
+# accountInactive/active index is stale for >8s (observed on RH).
+PHASE3_ORDER_POLL_TIMEOUT_MS = 20_000
 SLIPPAGE_BPS_DEFAULT = Decimal(IOC_PROTECT_BPS)
 SLIPPAGE_BPS_MAX = Decimal(500)
 VENUE_NAMES = {"arcus": VenueId.ARCUS, "hyperliquid": VenueId.HYPERLIQUID, "hl": VenueId.HYPERLIQUID,
@@ -603,8 +612,18 @@ async def _print_lighter_fee_fields(ad: Any, native: str, notes: list[str]) -> N
         notes.append(f"  lighter {src}: unexpected body type {type(body).__name__}")
         return
     rows = body.get("trades") or body.get("orders") or []
-    notes.append(f"  lighter fee raw fields from {src} (sanitized; scale is TODO: VERIFY_FROM_DOCS):")
+    acct = getattr(ad, "account_index", None)
+    notes.append(f"  lighter fee fields from {src} (sanitized; "
+                 f"fee_usd = usd_amount * raw_fee / 1_000_000):")
     shown = 0
+    if body.get("trades"):
+        try:
+            for fill in parse_trades(body, account_index=acct)[:5]:
+                notes.append(f"    trade_id={fill.trade_id} liquidity={fill.liquidity} "
+                             f"fee_usd={fill.fee_usd}")
+                shown += 1
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"    parse_trades failed ({type(exc).__name__}: {exc})")
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -619,19 +638,8 @@ async def _print_lighter_fee_fields(ad: Any, native: str, notes: list[str]) -> N
                 shown += 1
             continue
         notes.append(f"    raw={fields}")
-        try:
-            size = Decimal(str(fields.get("size", "0")))
-            price = Decimal(str(fields.get("price", "0")))
-            cands = trade_fee_scale_candidates(size, price, fields.get("taker_fee", 0),
-                                               fields.get("maker_fee", 0))
-            brief = ", ".join(f"div={c['divisor']} taker={c['taker_fee']}"
-                              + (f" bps={c['taker_implied_bps']}" if "taker_implied_bps" in c else "")
-                              for c in cands)
-            notes.append(f"    candidates: {brief}")
-        except Exception as exc:  # noqa: BLE001
-            notes.append(f"    candidates unavailable ({type(exc).__name__}: {exc})")
         shown += 1
-        if shown >= 5:
+        if shown >= 8:
             break
     if shown == 0:
         notes.append("    (no trades / fee fields in the response)")
@@ -706,6 +714,8 @@ async def run_phase3_roundtrip(adapters: Mapping[VenueId, Any], symbol: str,
             vs_open = await _poll_order_until(
                 ad, open_o.client_order_id,
                 lambda st: st is not None and st.status is OrderStatus.FILLED and st.filled_qty > ZERO,
+                interval_ms=POLL_INTERVAL_MS,
+                timeout_ms=PHASE3_ORDER_POLL_TIMEOUT_MS,
                 sleep_ms=sleep_ms)
             oms_apply_query(oms, open_o.client_order_id, vs_open, clock.now_ms())
             mid_qty, mid_pos = await _poll_positions_until(
@@ -732,6 +742,8 @@ async def run_phase3_roundtrip(adapters: Mapping[VenueId, Any], symbol: str,
             vs_close = await _poll_order_until(
                 ad, close_o.client_order_id,
                 lambda st: st is not None and is_terminal_venue_status(st.status),
+                interval_ms=POLL_INTERVAL_MS,
+                timeout_ms=PHASE3_ORDER_POLL_TIMEOUT_MS,
                 sleep_ms=sleep_ms)
             if vs_close is not None and is_terminal_venue_status(vs_close.status):
                 confirmed_ids.add(close_o.client_order_id)
@@ -760,6 +772,8 @@ async def run_phase3_roundtrip(adapters: Mapping[VenueId, Any], symbol: str,
                     fq_vs = await _poll_order_until(
                         ad, flat_o.client_order_id,
                         lambda st: st is not None and is_terminal_venue_status(st.status),
+                        interval_ms=POLL_INTERVAL_MS,
+                        timeout_ms=PHASE3_ORDER_POLL_TIMEOUT_MS,
                         sleep_ms=sleep_ms)
                     if fq_vs is not None and is_terminal_venue_status(fq_vs.status):
                         confirmed_ids.add(flat_o.client_order_id)
@@ -892,8 +906,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="local signature + EnvironmentGuard only; zero network")
     ap.add_argument("--test-dms-kill", action="store_true",
                     help="E2E venue-side auto-cancel: far post-only (no immediate cancel), arm DMS, "
-                         "staged wait (window+5s), assert CANCELED and filled_qty==0, then disarm")
-    ap.add_argument("--phase", default="all", choices=("all", "1", "2", "3"))
+                         "staged wait (window+5s), then poll up to 90s for CANCELED or "
+                         "canceled-expired with filled_qty==0, then disarm")
+    ap.add_argument("--phase", default="all", choices=("all", "1", "2", "3"),
+                    help="1=credentials/DMS arm, 2=far post-only, 3=IOC open/close. "
+                         "Phase 3 order terminal-state polls wait up to 20s (place/position "
+                         "short polls stay 8s).")
     ap.add_argument("--config", default=str(DEFAULT_CONFIG))
     ap.add_argument("--fetch-public-books", action="store_true",
                     help="GET official TESTNET public books (Lighter RH orderBookDetails / orderBookOrders, "

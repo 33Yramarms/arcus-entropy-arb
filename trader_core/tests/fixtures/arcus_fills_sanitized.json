@@ -1,0 +1,10 @@
+{"fills": [
+  {"tradeId": "900001", "orderId": "order-test-1", "address": "0x0000000000000000000000000000000000000001", "accountIndex": 0,
+   "marketId": 1, "marketDisplayName": "BTC-USD", "side": "BUY", "originalSize": "0.0003", "size": "0.0002",
+   "price": "59855.2", "fee": "0.00538697", "role": "TAKER", "createdAt": 1796245200123456},
+  {"tradeId": "900002", "orderId": "order-test-1", "address": "0x0000000000000000000000000000000000000001", "accountIndex": 0,
+   "marketId": 1, "marketDisplayName": "BTC-USD", "side": "BUY", "originalSize": "0.0003", "size": "0.0001",
+   "price": "59855.3", "fee": "0.00269349", "role": "MAKER", "createdAt": 1796245200223456},
+  {"tradeId": "900003", "marketId": 1, "marketDisplayName": "BTC-USD", "side": "SELL", "size": "0.1", "price": "1",
+   "fee": "0", "role": "TAKER", "createdAt": 1796245200323456}
+]}

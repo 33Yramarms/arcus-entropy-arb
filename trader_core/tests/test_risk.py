@@ -132,7 +132,10 @@ def test_every_reject_code_at_once_including_kill_switch() -> None:
     # All codes except VENUE_NOT_READY, order-level NOT_RISK_REDUCING, and the two Sprint 5B low-wear-only
     # wear-budget codes (covered in tests/test_low_wear_budget.py). Policy here is the default "arbitrage".
     low_wear_only = {"MAX_SINGLE_ROUND_TRIP_WEAR", "MAX_DAILY_WEAR_BUDGET"}
-    assert set(d.reject_reasons) == {c.value for c in RejectCode} - {"VENUE_NOT_READY", "NOT_RISK_REDUCING"} - low_wear_only
+    # Sprint 6B: CROSS_VENUE_MID_DIVERGENCE needs diverged books (covered in tests/test_cross_venue_mid_divergence.py).
+    divergence = {"CROSS_VENUE_MID_DIVERGENCE"}
+    assert set(d.reject_reasons) == ({c.value for c in RejectCode} - {"VENUE_NOT_READY", "NOT_RISK_REDUCING"}
+                                     - low_wear_only - divergence)
     w.agg.on_message(H, {"channel": "l2", "data": {"s": {"coin": "BTC", "time": 1, "levels": [
         [{"px": "0", "sz": "1"}], [{"px": "2", "sz": "1"}]]}}})                          # HL BTC -> NOT_READY
     d2 = eng.evaluate(_intent(pair=PAIR_ARCUS_HL, buy=H, sell=A, ts=w.clock.now_ms()), w.agg.state(), pf)
@@ -140,7 +143,8 @@ def test_every_reject_code_at_once_including_kill_switch() -> None:
     d3 = eng.evaluate_risk_reducing("h-1", venue=A, symbol="BTC", exposure_before=D(1), delta=D(2),
                                     aggregator_state=w.agg.state())              # Sprint 4B order-level gate
     assert d3.reject_reasons == ("NOT_RISK_REDUCING",)
-    assert set(d.reject_reasons) | set(d2.reject_reasons) | set(d3.reject_reasons) == {c.value for c in RejectCode} - low_wear_only
+    assert set(d.reject_reasons) | set(d2.reject_reasons) | set(d3.reject_reasons) == ({c.value for c in RejectCode} - low_wear_only
+                                                                                     - divergence)
     assert {LAYER[RejectCode(c)] for c in d.reject_reasons} == {"global", "input", "venue", "pair"}
 
 

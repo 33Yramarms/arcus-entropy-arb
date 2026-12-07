@@ -42,7 +42,8 @@ from urllib.parse import urlparse
 
 from trader_core.clock import Clock
 from trader_core.dec import ZERO, loads as dec_loads
-from trader_core.exec_base import (DEFAULT_LIGHTER_PROFILE, BusinessRejectError, DeadManAck, DeploymentProfile,
+from trader_core.exec_base import (DEFAULT_LIGHTER_MAINNET_PROFILE, DEFAULT_LIGHTER_PROFILE, MAINNET_ENV,
+                                   BusinessRejectError, DeadManAck, DeploymentProfile,
                                    EnvironmentGuard, EnvironmentViolation, ExecutionError, QueryResult,
                                    RetryableNetworkError, VenueBalance, VenuePosition, make_error,
                                    validate_lighter_api_key_index)
@@ -56,6 +57,7 @@ from trader_core.registry import InstrumentRegistry
 TESTNET_REST = DEFAULT_LIGHTER_PROFILE.rest_url
 TESTNET_WS = DEFAULT_LIGHTER_PROFILE.ws_url
 TESTNET_CHAIN_ID = 300
+MAINNET_CHAIN_ID = 304                     # Sprint 6B: EnvironmentGuard("mainnet") only (LIGHTER_MAINNET profile)
 AUTH_TOKEN_TTL_S = 3600  # official max is 8 hours; we mint 1 hour
 INACTIVE_ORDERS_LIMIT = 100  # official maximum for accountInactiveOrders
 REQUEST_TIMEOUT_S = 10
@@ -209,10 +211,15 @@ class LocalHttpLighterSigner:
         self.base_url = assert_loopback_signer_target(base_url).rstrip("/")
         self.timeout_s = timeout_s
 
-    def _post(self, path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def health(self) -> dict[str, Any]:
+        """``GET /health`` of the local signer: ``ok``, ``chainId``, ``singleKeyMode``, key indexes, ``env``."""
+        return self._post("/health", None)
+
+    def _post(self, path: str, payload: Mapping[str, Any] | None) -> dict[str, Any]:
         assert_loopback_signer_target(self.base_url if self.base_url.startswith("unix://") else self.base_url)
-        body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-        headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
+        method = "GET" if payload is None else "POST"
+        body = b"" if payload is None else json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        headers = {} if payload is None else {"Content-Type": "application/json", "Content-Length": str(len(body))}
         if self.base_url.startswith("unix://"):
             conn: HTTPConnection = _UnixHTTPConnection(self.base_url[len("unix://"):], self.timeout_s)
             request_path = path
@@ -222,7 +229,7 @@ class LocalHttpLighterSigner:
             prefix = parsed.path.rstrip("/")
             request_path = prefix + path
         try:
-            conn.request("POST", request_path, body=body, headers=headers)
+            conn.request(method, request_path, body=body or None, headers=headers)
             resp = conn.getresponse()
             raw = resp.read()
         finally:
@@ -253,6 +260,27 @@ class LocalHttpLighterSigner:
         return str(data["authToken"])
 
 
+def check_mainnet_signer_health(health: Any, *, trade_key_index: int | None = None,
+                                dms_key_index: int | None = None) -> None:
+    """Sprint 6B pure check of the Go signer ``/health`` body for mainnet use (see tools/lighter_signer_go)."""
+    if not isinstance(health, Mapping):
+        raise EnvironmentViolation("signer /health is not an object")
+    chain = health.get("chainId")
+    if not isinstance(chain, int) or isinstance(chain, bool) or chain != MAINNET_CHAIN_ID:
+        raise EnvironmentViolation(f"signer /health chainId={chain!r}, mainnet needs {MAINNET_CHAIN_ID}")
+    if health.get("singleKeyMode") is not False:
+        raise EnvironmentViolation(f"signer /health singleKeyMode={health.get('singleKeyMode')!r}; mainnet needs false")
+    if health.get("env") != MAINNET_ENV:
+        raise EnvironmentViolation(f"signer /health env={health.get('env')!r}; mainnet needs 'mainnet'")
+    t_idx, d_idx = health.get("tradeKeyIndex"), health.get("dmsKeyIndex")
+    if t_idx == d_idx:
+        raise EnvironmentViolation("signer /health reports equal trade and DMS key indexes")
+    if trade_key_index is not None and t_idx != trade_key_index:
+        raise EnvironmentViolation(f"signer tradeKeyIndex {t_idx!r} != adapter api_key_index {trade_key_index}")
+    if dms_key_index is not None and d_idx != dms_key_index:
+        raise EnvironmentViolation(f"signer dmsKeyIndex {d_idx!r} != adapter dms_key_index {dms_key_index}")
+
+
 def _to_int_exact(value: Decimal, step: Decimal, name: str) -> int:
     if step <= ZERO:
         raise BusinessRejectError(VenueId.LIGHTER, f"{name}: non-positive step")
@@ -272,8 +300,9 @@ class LighterExecution:
                  rest_url: str | None = None, ws_url: str | None = None,
                  chain_id: int | None = None, dry_run: bool = False,
                  request_timeout_s: int = REQUEST_TIMEOUT_S) -> None:
+        mainnet = getattr(guard, "env", None) == MAINNET_ENV
         if profile is None:
-            bound = DEFAULT_LIGHTER_PROFILE
+            bound = DEFAULT_LIGHTER_MAINNET_PROFILE if mainnet else DEFAULT_LIGHTER_PROFILE
         elif isinstance(profile, str):
             from trader_core.exec_base import DEPLOYMENT_PROFILES_BY_NAME
             try:
@@ -286,10 +315,17 @@ class LighterExecution:
             raise EnvironmentViolation(f"profile {bound.name} is not a Lighter profile")
         rest_url = rest_url if rest_url is not None else bound.rest_url
         ws_url = ws_url if ws_url is not None else bound.ws_url
-        chain_id = TESTNET_CHAIN_ID if chain_id is None else chain_id
+        if chain_id is None:
+            chain_id = MAINNET_CHAIN_ID if mainnet else TESTNET_CHAIN_ID
         guard.check_bound_endpoints(self.venue, rest_url, ws_url, chain_id)
         validate_lighter_api_key_index(api_key_index, name="api_key_index")
         validate_lighter_api_key_index(dms_key_index, name="dms_key_index")
+        if mainnet and api_key_index == dms_key_index:
+            # Sprint 6B: mainnet forbids single-key mode — the DMS key must be physically separate.
+            raise EnvironmentViolation("mainnet Lighter refuses single-key mode: api_key_index == dms_key_index "
+                                       f"({api_key_index}); use separate trade and DMS keys")
+        self.environment = MAINNET_ENV if mainnet else "testnet"
+        self._signer_health_ok = not mainnet
         # Equal indexes are single-key mode: one non-whitelisted key signs both orders and
         # cancel-all (official 71003 is then an operator precondition, not a constructor check).
         self.guard, self.clock, self.registry = guard, clock, registry
@@ -599,7 +635,30 @@ class LighterExecution:
         except Exception as exc:  # noqa: BLE001
             raise make_error(self.venue, f"{type(exc).__name__}: {exc}", exc=exc) from exc
 
+    def verify_signer_health(self) -> dict[str, Any]:
+        """Mainnet: the local signer's ``/health`` must report chainId 304, singleKeyMode false, env mainnet and our
+        two (distinct) key indexes. Testnet: no-op (behaviour unchanged). Raises :class:`EnvironmentViolation`."""
+        if self.environment != MAINNET_ENV:
+            return {}
+        health_fn = getattr(self.signer, "health", None)
+        if health_fn is None:
+            raise EnvironmentViolation("mainnet Lighter needs a signer exposing /health (LocalHttpLighterSigner)")
+        try:
+            health = health_fn()
+        except EnvironmentViolation:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise EnvironmentViolation(f"mainnet signer /health failed: {type(exc).__name__}") from exc
+        check_mainnet_signer_health(health, trade_key_index=self.api_key_index, dms_key_index=self.dms_key_index)
+        self._signer_health_ok = True
+        return dict(health)
+
+    def _require_ready(self) -> None:
+        if not self._signer_health_ok:
+            self.verify_signer_health()
+
     async def submit_order(self, order: OrderSnapshot) -> None:
+        self._require_ready()
         async with self._slot_lock(self.api_key_index):
             n = await self._allocate_nonce(self.api_key_index, preferred=order.nonce)
             if order.nonce != n:
@@ -610,6 +669,7 @@ class LighterExecution:
             await self._submit_signed(rec, self.api_key_index)
 
     async def cancel_order(self, order: OrderSnapshot) -> None:
+        self._require_ready()
         async with self._slot_lock(self.api_key_index):
             # Cancel is its own tx on the trade slot; do not reuse the create nonce.
             n = await self._allocate_nonce(self.api_key_index, preferred=order.cancel_nonce)
@@ -685,6 +745,7 @@ class LighterExecution:
         return tuple(VenueBalance(self.venue, r["asset"], r["total"], r["available"]) for r in rows)
 
     async def set_dead_man_switch(self, deadline_ms: int | None, *, nonce: int | None = None) -> DeadManAck:
+        self._require_ready()
         async with self._slot_lock(self.dms_key_index):
             n = await self._allocate_nonce(self.dms_key_index, preferred=nonce)
             rec = self.sign_schedule_cancel(deadline_ms, n)
@@ -760,7 +821,7 @@ def fetch_public_json(url: str, *, guard: EnvironmentGuard, timeout_s: int = 10)
     return dec_loads(raw) if raw else {}
 
 
-__all__ = ["TESTNET_CHAIN_ID", "TESTNET_REST", "TESTNET_WS", "TX_L2_CANCEL_ALL_ORDERS", "TX_L2_CANCEL_ORDER",
+__all__ = ["MAINNET_CHAIN_ID", "check_mainnet_signer_health", "TESTNET_CHAIN_ID", "TESTNET_REST", "TESTNET_WS", "TX_L2_CANCEL_ALL_ORDERS", "TX_L2_CANCEL_ORDER",
            "TX_L2_CREATE_ORDER", "LighterExecution", "LighterSigner", "LocalHttpLighterSigner",
            "OfficialLighterSigner", "OfficialSignerNotAvailable", "RecordingSigner",
            "assert_loopback_signer_target", "fetch_public_json"]

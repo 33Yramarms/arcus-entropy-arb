@@ -35,7 +35,9 @@ def test_src_is_scanned() -> None:
             # Sprint 5C2
             "order_align.py",
             # Sprint 6A
-            "live_testnet.py"} <= names
+            "live_testnet.py",
+            # Sprint 6B
+            "mainnet_shadow.py"} <= names
 
 
 def test_no_float_anywhere_in_src() -> None:
@@ -161,7 +163,9 @@ PURE_MODULES = {"models.py", "evaluator.py", "risk.py", "registry.py", "registry
                 # Sprint 5C: official Lighter REST parsers (no network)
                 "lighter_rest.py", "order_align.py",
                 # Sprint 6A: testnet live session orchestration (asyncio only, no network import)
-                "live_testnet.py"}
+                "live_testnet.py",
+                # Sprint 6B: mainnet read-only shadow helpers (no network import, no credentials)
+                "mainnet_shadow.py"}
 ASYNCIO_NET_ATTRS = {"open_connection", "start_server", "create_connection", "create_datagram_endpoint",
                      "sock_connect", "getaddrinfo", "open_unix_connection", "start_unix_server", "create_server"}
 
@@ -331,3 +335,59 @@ def test_live_paper_script_has_no_order_path_to_network() -> None:
     assert "trader_core.exec_base" in mods          # only for install_redaction
     live = (ROOT / "src" / "trader_core" / "live_paper.py").read_text()
     assert "PaperExchange(" in live and "LIVE-BOOK PAPER / SIMULATED" in live
+
+
+# ------------------------------------------------------------------ Sprint 6B: mainnet physical isolation
+MAINNET_HOSTS = ("api.arcus.xyz", "mainnet.zklighter.elliot.ai")
+TESTNET_HOSTS = ("api.testnet.arcus.xyz", "rh-testnet.lighter.xyz", "testnet.zklighter.elliot.ai")
+# Mainnet host strings may be defined ONLY here: the profile module, the read-only paper transport, and a docstring.
+MAINNET_HOSTS_ALLOWED_CONSTANTS = {"exec_base.py", "live_transport.py"}
+TESTNET_ONLY_FILES = {"exec_arcus.py", "exec_hyperliquid.py", "exec_lighter.py", "live_testnet.py",
+                      "run_testnet_smoke.py", "run_testnet_live.py"}
+
+
+def _string_constants(path: pathlib.Path) -> list[tuple[int, str]]:
+    """String constants that are not docstrings."""
+    tree = ast.parse(path.read_text())
+    doc_ids = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            body = node.body
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+                doc_ids.add(id(body[0].value))
+    return [(n.lineno, n.value) for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in doc_ids]
+
+
+def test_mainnet_host_constants_live_only_in_the_allowed_modules() -> None:
+    for path in SRC + SCRIPTS:
+        if path.name in MAINNET_HOSTS_ALLOWED_CONSTANTS and path.parent.name in ("trader_core",):
+            continue
+        hits = [(ln, s) for ln, s in _string_constants(path) if any(h in s for h in MAINNET_HOSTS)]
+        assert not hits, f"{path}: mainnet host constant outside the profile module / transport: {hits}"
+
+
+def test_testnet_modules_still_ban_mainnet_hosts_and_chain_ids() -> None:
+    names = {p.name for p in SRC + SCRIPTS}
+    assert TESTNET_ONLY_FILES <= names
+    for path in SRC + SCRIPTS:
+        if path.name not in TESTNET_ONLY_FILES:
+            continue
+        for ln, s in _string_constants(path):
+            assert not any(h in s for h in MAINNET_HOSTS), f"{path}:{ln}: mainnet host {s!r} in a testnet module"
+    # the testnet guard is the default and the testnet runners construct it explicitly
+    assert 'EnvironmentGuard("testnet")' in (ROOT / "scripts" / "run_testnet_live.py").read_text()
+    base = (ROOT / "src" / "trader_core" / "exec_base.py").read_text()
+    assert "def __init__(self, env: str = REQUIRED_ENV)" in base
+    assert 'REQUIRED_ENV = "testnet"' in base
+    for chain in ("300", "466324"):
+        assert chain in base
+
+
+def test_mainnet_shadow_has_no_testnet_host_and_no_adapter_class() -> None:
+    for name in ("run_mainnet_shadow.py", "mainnet_shadow.py"):
+        path = next(p for p in SRC + SCRIPTS if p.name == name)
+        for ln, s in _string_constants(path):
+            assert not any(h in s for h in TESTNET_HOSTS + MAINNET_HOSTS), f"{path}:{ln}: {s!r}"
+        classes = [n.name for n in ast.walk(ast.parse(path.read_text())) if isinstance(n, ast.ClassDef)]
+        assert classes in ([], ["MainnetShadowError"]), classes

@@ -89,6 +89,7 @@ class RejectCode(StrEnum):
     VENUE_OPENS_BLOCKED = "VENUE_OPENS_BLOCKED"
     MAX_SINGLE_ROUND_TRIP_WEAR = "MAX_SINGLE_ROUND_TRIP_WEAR"   # low-wear only
     MAX_DAILY_WEAR_BUDGET = "MAX_DAILY_WEAR_BUDGET"             # low-wear only
+    CROSS_VENUE_MID_DIVERGENCE = "CROSS_VENUE_MID_DIVERGENCE"   # Sprint 6B: frozen / halted leg guard
 
 
 LAYER = {RejectCode.KILL_SWITCH: "global", RejectCode.INVALID_INTENT: "input",
@@ -99,7 +100,8 @@ LAYER = {RejectCode.KILL_SWITCH: "global", RejectCode.INVALID_INTENT: "input",
          RejectCode.NET_EXPOSURE_LIMIT: "global", RejectCode.MAX_CONSECUTIVE_LOSSES: "global",
          RejectCode.STABLECOIN_DEPEG: "global", RejectCode.PAIR_PAUSED: "pair",
          RejectCode.NOT_RISK_REDUCING: "order", RejectCode.VENUE_OPENS_BLOCKED: "venue",
-         RejectCode.MAX_SINGLE_ROUND_TRIP_WEAR: "global", RejectCode.MAX_DAILY_WEAR_BUDGET: "global"}
+         RejectCode.MAX_SINGLE_ROUND_TRIP_WEAR: "global", RejectCode.MAX_DAILY_WEAR_BUDGET: "global",
+         RejectCode.CROSS_VENUE_MID_DIVERGENCE: "pair"}
 
 
 @dataclass(frozen=True)
@@ -118,6 +120,14 @@ class RiskLimits:
     require_peg_data: bool = False                   # True = fail closed (green-poke-1 preset); False = backward compat
     max_single_round_trip_wear_bps: Decimal = Decimal(15)   # low-wear: one trip above this latches a breaker
     max_daily_wear_budget_usd: Decimal = Decimal(50)        # low-wear: cumulative -min(net,0) per UTC day
+    # Sprint 6B: |mid_a - mid_b| / ((mid_a + mid_b) / 2) * 10000 above this rejects a NEW open
+    # (a frozen / halted venue book produces a fake cross-venue "arbitrage" signal).
+    max_cross_venue_mid_diff_bps: Decimal = Decimal(100)
+
+    def __post_init__(self) -> None:
+        v = self.max_cross_venue_mid_diff_bps
+        if not isinstance(v, Decimal) or not v.is_finite() or v <= ZERO:
+            raise ValueError("max_cross_venue_mid_diff_bps must be a positive finite Decimal")
 
 
 @dataclass(frozen=True)
@@ -332,6 +342,32 @@ class RiskEngine:
         return RiskDecision(intent_id=decision_id, approved=not codes, reject_reasons=tuple(c.value for c in codes),
                             ts_ms=now, details=tuple(details))
 
+    def check_opportunity(self, symbol: str, venue_a: VenueId, venue_b: VenueId,
+                          aggregator_state: AggregatorState) -> str | None:
+        """Sprint 6B cross-venue mid divergence breaker for a NEW open on ``symbol`` across two venues.
+
+        ``mid = (best_bid + best_ask) / 2`` per leg from the live aggregator books;
+        ``diff_bps = |mid_a - mid_b| / ((mid_a + mid_b) / 2) * 10000``. Returns a reason string when
+        ``diff_bps > max_cross_venue_mid_diff_bps`` (reject), else ``None``. A missing book / touch is
+        left to the venue layer (VENUE_NOT_READY) and is not reported here.
+        """
+        mids: list[Decimal] = []
+        for v in (venue_a, venue_b):
+            b = aggregator_state.book(v, symbol)
+            if b is None or b.best_bid is None or b.best_ask is None:
+                return None
+            mids.append((b.best_bid + b.best_ask) / TWO)
+        mid_a, mid_b = mids
+        avg = (mid_a + mid_b) / TWO
+        if avg <= ZERO:
+            return None
+        diff_bps = abs(mid_a - mid_b) / avg * BPS
+        lim = self.limits.max_cross_venue_mid_diff_bps
+        if diff_bps > lim:
+            return (f"{venue_a.name} mid {mid_a} vs {venue_b.name} mid {mid_b}: {diff_bps:.2f} bps > {lim} bps "
+                    f"(frozen / halted leg?)")
+        return None
+
     def evaluate(self, intent: TradeIntent, aggregator_state: AggregatorState,
                  portfolio_state: PortfolioState, peg_state: StablecoinPegState | None = None) -> RiskDecision:
         L, st, pf = self.limits, aggregator_state, portfolio_state
@@ -375,6 +411,10 @@ class RiskEngine:
         why = self.registry.spec_mismatch_reason(sym, intent.pair)
         if why is not None:
             rej(RejectCode.SPEC_MISMATCH, why)
+        if intent.opens_position:
+            div = self.check_opportunity(sym, intent.buy_venue, intent.sell_venue, st)
+            if div is not None:
+                rej(RejectCode.CROSS_VENUE_MID_DIVERGENCE, div)
         paused = self.pair_pause_reason(sym, intent.pair)
         if paused is not None and intent.opens_position:
             rej(RejectCode.PAIR_PAUSED, paused)

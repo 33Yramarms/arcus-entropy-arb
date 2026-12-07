@@ -7,12 +7,26 @@ import (
 )
 
 const (
-	LockedChainID     uint32 = 300
+	LockedChainID     uint32 = 300 // testnet (default env)
 	DeniedMainnetA    uint32 = 304
 	DeniedMainnetB    uint32 = 466324
+	MainnetChainID    uint32 = 304    // Sprint 6B: only with LIGHTER_SIGNER_ENV=mainnet
+	DeniedRHMainnet   uint32 = 466324 // Lighter on Robinhood Chain mainnet: refused in every env
 	DefaultListen            = "127.0.0.1:18080"
 	MaxAuthTTLSeconds        = 8 * 60 * 60 // official API-key-signed token max expiry
+
+	EnvTestnet = "testnet"
+	EnvMainnet = "mainnet"
 )
+
+// mainnetKeyVars are read ONLY when LIGHTER_SIGNER_ENV=mainnet; testnet mode refuses to start if any is set.
+var mainnetKeyVars = []string{"LIGHTER_MAINNET_TRADE_SK", "LIGHTER_MAINNET_TRADE_KEY_INDEX",
+	"LIGHTER_MAINNET_DMS_SK", "LIGHTER_MAINNET_DMS_KEY_INDEX"}
+
+// testnetKeyVars are refused in mainnet mode (fail closed on a mixed environment).
+var testnetKeyVars = []string{"LIGHTER_SIGNER_API_SK", "LIGHTER_TESTNET_API_SK", "LIGHTER_SIGNER_DMS_SK",
+	"LIGHTER_TESTNET_DMS_SK", "LIGHTER_SIGNER_API_KEY_INDEX", "LIGHTER_TESTNET_API_KEY_INDEX",
+	"LIGHTER_SIGNER_DMS_KEY_INDEX", "LIGHTER_TESTNET_DMS_KEY_INDEX"}
 
 type config struct {
 	Listen        string // "127.0.0.1:port" or "unix:///abs/path.sock"
@@ -23,6 +37,34 @@ type config struct {
 	DMSKeyHex     string
 	DMSIndex      uint8
 	SingleKeyMode bool
+	Env           string // "testnet" (default) | "mainnet"
+}
+
+// lockedChainFor returns the only chain id the given env may sign for.
+func lockedChainFor(env string) uint32 {
+	if env == EnvMainnet {
+		return MainnetChainID
+	}
+	return LockedChainID
+}
+
+// envOrDefault maps an empty Env (struct literals in older call sites / tests) to testnet.
+func envOrDefault(env string) string {
+	if env == "" {
+		return EnvTestnet
+	}
+	return env
+}
+
+func parseSignerEnv(env map[string]string) (string, error) {
+	raw, present := env["LIGHTER_SIGNER_ENV"]
+	if !present || strings.TrimSpace(raw) == "" {
+		return EnvTestnet, nil
+	}
+	if raw != EnvTestnet && raw != EnvMainnet {
+		return "", fmt.Errorf("LIGHTER_SIGNER_ENV must be exactly %q or %q", EnvTestnet, EnvMainnet)
+	}
+	return raw, nil
 }
 
 func envMap(pairs []string) map[string]string {
@@ -46,7 +88,19 @@ func firstEnv(env map[string]string, keys ...string) string {
 }
 
 func loadConfig(env map[string]string) (config, error) {
-	cfg := config{Listen: DefaultListen, ChainID: LockedChainID}
+	signerEnv, err := parseSignerEnv(env)
+	if err != nil {
+		return config{}, err
+	}
+	if signerEnv == EnvMainnet {
+		return loadMainnetConfig(env)
+	}
+	for _, k := range mainnetKeyVars {
+		if strings.TrimSpace(env[k]) != "" {
+			return config{}, fmt.Errorf("%s is set but LIGHTER_SIGNER_ENV is testnet; refusing a mixed environment", k)
+		}
+	}
+	cfg := config{Listen: DefaultListen, ChainID: LockedChainID, Env: EnvTestnet}
 	if v := firstEnv(env, "LIGHTER_SIGNER_LISTEN"); v != "" {
 		cfg.Listen = v
 	}
@@ -90,6 +144,86 @@ func loadConfig(env map[string]string) (config, error) {
 		return cfg, err
 	}
 	return cfg, nil
+}
+
+// loadMainnetConfig: chain 304 only, dual-key only (separate trade + DMS key material and indexes).
+func loadMainnetConfig(env map[string]string) (config, error) {
+	cfg := config{Listen: DefaultListen, ChainID: MainnetChainID, Env: EnvMainnet}
+	for _, k := range testnetKeyVars {
+		if strings.TrimSpace(env[k]) != "" {
+			return cfg, fmt.Errorf("%s is set but LIGHTER_SIGNER_ENV is mainnet; mainnet reads only LIGHTER_MAINNET_* key variables", k)
+		}
+	}
+	if v := firstEnv(env, "LIGHTER_SIGNER_LISTEN"); v != "" {
+		cfg.Listen = v
+	}
+	if v := firstEnv(env, "LIGHTER_SIGNER_CHAIN_ID"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil {
+			return cfg, fmt.Errorf("LIGHTER_SIGNER_CHAIN_ID must be an integer")
+		}
+		cfg.ChainID = uint32(n)
+	}
+	if err := validateChainIDForEnv(EnvMainnet, cfg.ChainID); err != nil {
+		return cfg, err
+	}
+	if err := validateListen(cfg.Listen); err != nil {
+		return cfg, err
+	}
+	cfg.TradeKeyHex = firstEnv(env, "LIGHTER_MAINNET_TRADE_SK")
+	cfg.DMSKeyHex = firstEnv(env, "LIGHTER_MAINNET_DMS_SK")
+	if cfg.TradeKeyHex == "" || cfg.DMSKeyHex == "" {
+		return cfg, fmt.Errorf("mainnet refuses single-key mode: both LIGHTER_MAINNET_TRADE_SK and LIGHTER_MAINNET_DMS_SK are required")
+	}
+	if sameKeyMaterial(cfg.TradeKeyHex, cfg.DMSKeyHex) {
+		return cfg, fmt.Errorf("mainnet refuses single-key mode: trade and DMS key material must differ")
+	}
+	tradeIdx, tset, err := parseOptionalAPIKeyIndex(env, "LIGHTER_MAINNET_TRADE_KEY_INDEX", "LIGHTER_MAINNET_TRADE_KEY_INDEX")
+	if err != nil {
+		return cfg, err
+	}
+	dmsIdx, dset, err := parseOptionalAPIKeyIndex(env, "LIGHTER_MAINNET_DMS_KEY_INDEX", "LIGHTER_MAINNET_DMS_KEY_INDEX")
+	if err != nil {
+		return cfg, err
+	}
+	if !tset || !dset {
+		return cfg, fmt.Errorf("mainnet requires LIGHTER_MAINNET_TRADE_KEY_INDEX and LIGHTER_MAINNET_DMS_KEY_INDEX")
+	}
+	if tradeIdx == dmsIdx {
+		return cfg, fmt.Errorf("mainnet refuses single-key mode: trade and DMS key indexes must differ (both %d)", tradeIdx)
+	}
+	acctRaw := firstEnv(env, "LIGHTER_SIGNER_ACCOUNT_INDEX", "LIGHTER_MAINNET_ACCOUNT_INDEX")
+	if acctRaw == "" {
+		return cfg, fmt.Errorf("missing LIGHTER_SIGNER_ACCOUNT_INDEX (or LIGHTER_MAINNET_ACCOUNT_INDEX)")
+	}
+	acct, err := strconv.ParseInt(acctRaw, 10, 64)
+	if err != nil {
+		return cfg, fmt.Errorf("LIGHTER_SIGNER_ACCOUNT_INDEX must be an integer")
+	}
+	cfg.AccountIndex = acct
+	cfg.TradeIndex, cfg.DMSIndex, cfg.SingleKeyMode = tradeIdx, dmsIdx, false
+	return cfg, nil
+}
+
+// validateChainIDForEnv: testnet locks 300 (refuses 304, 466324); mainnet locks 304 (refuses 300, 466324).
+func validateChainIDForEnv(env string, id uint32) error {
+	switch envOrDefault(env) {
+	case EnvTestnet:
+		return validateChainID(id)
+	case EnvMainnet:
+		if id == DeniedRHMainnet {
+			return fmt.Errorf("Lighter-on-Robinhood mainnet chain id %d refused in every env", id)
+		}
+		if id == LockedChainID {
+			return fmt.Errorf("testnet chain id %d refused in mainnet env (locked to %d)", id, MainnetChainID)
+		}
+		if id != MainnetChainID {
+			return fmt.Errorf("chain id %d refused (mainnet env is locked to %d)", id, MainnetChainID)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown signer env %q", env)
+	}
 }
 
 // applyDMSMode chooses single-key vs dual-slot mode.

@@ -230,3 +230,13 @@ def test_parse_bbo_and_book_levels_expose_tops_and_mid() -> None:
     top = parse_book_top_from_levels(contents)
     assert top == (D("59991.0"), D("60009.0"))
     assert parse_book_mid_from_levels(contents) == D("60000.0")
+
+
+def test_query_fills_dry_run_opens_no_socket() -> None:
+    """Sprint 6A: GET /v1/fills helper is a no-op in dry-run (no network)."""
+    import asyncio
+    k = SigningKey.generate()
+    ad = ArcusExecution(EnvironmentGuard("testnet"), FakeClock(T0), make_registry(),
+                        secret_hex=bytes(k).hex(), api_key_hex=bytes(k.verify_key).hex(),
+                        address="0x" + "11" * 20, account_index=0, dry_run=True)
+    assert asyncio.run(ad.query_fills(market="BTC-USD")) == ()

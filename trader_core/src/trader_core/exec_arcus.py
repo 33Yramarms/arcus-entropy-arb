@@ -42,6 +42,7 @@ REQUEST_TIMEOUT_S = 10
 # epoch microseconds). Cap pages so a deep book cannot loop forever.
 ARCUS_ORDERS_PAGE_LIMIT = 1000
 ARCUS_ORDERS_MAX_PAGES = 10
+ARCUS_FILLS_LIMIT_MAX = 1000  # official GET /v1/fills: default and max 1000 (silently clamped)
 ARCUS_TIME_BOUND_MIN = 100_000_000_000_000  # official minimum for from/to (1e14 µs)
 
 
@@ -347,6 +348,21 @@ class ArcusExecution:
             return ()
         return (VenueBalance(self.venue, "USDG", Decimal(str(eq)), Decimal(str(free))),)
 
+    async def query_fills(self, *, market: str | None = None, limit: int = 100) -> tuple[FillReport, ...]:
+        """Official ``GET /v1/fills?address=...`` (no auth header per docs; openapi-2026.12.01).
+
+        Returns :func:`parse_arcus_fills` rows keyed by the venue ``orderId`` (REST fills carry no
+        ``clientId`` — that field is documented as streaming-only). Dry-run returns ``()``.
+        """
+        if self.dry_run:
+            return ()
+        params = {"address": self.address, "accountIndex": str(self.account_index),
+                  "limit": str(max(1, min(int(limit), ARCUS_FILLS_LIMIT_MAX)))}
+        if market:
+            params["market"] = market
+        data = await self._request("GET", "/v1/fills", params=params)
+        return parse_arcus_fills(data)
+
     async def set_dead_man_switch(self, deadline_ms: int | None) -> DeadManAck:
         body, ts, sig = self.sign_schedule_cancel(deadline_ms)
         if self.dry_run:
@@ -460,6 +476,37 @@ def _parse_arcus_ws(frame: Mapping[str, Any]) -> list[ExchangeEvent]:
 
 
 
+def parse_arcus_fills(body: Any) -> tuple[FillReport, ...]:
+    """Parse official ``GetFillsResponse.fills[]`` (unified ``fill`` schema, openapi-2026.12.01).
+
+    Only required, documented fields are read: ``tradeId``, ``orderId``, ``size``, ``price``, ``fee``,
+    ``role`` (MAKER / TAKER), ``createdAt`` (epoch microseconds). ``FillReport.client_order_id`` is the
+    venue ``orderId``: REST fills have no ``clientId`` (streaming-only per the schema), so the caller
+    maps ``orderId`` back to its OMS id. ``fee`` is a decimal string in quote currency.
+    Rows missing a required field, or with a non-positive size / price, are skipped.
+    """
+    rows = body.get("fills") if isinstance(body, Mapping) else body
+    if not isinstance(rows, list):
+        return ()
+    out: list[FillReport] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if any(row.get(k) in (None, "") for k in ("tradeId", "orderId", "size", "price", "fee", "createdAt")):
+            continue
+        try:
+            qty, px, fee = Decimal(str(row["size"])), Decimal(str(row["price"])), Decimal(str(row["fee"]))
+            ts_ms = int(row["createdAt"]) // 1000
+        except (ArithmeticError, TypeError, ValueError):
+            continue
+        if qty <= ZERO or px <= ZERO:
+            continue
+        role = str(row.get("role", "")).upper()
+        out.append(FillReport(VenueId.ARCUS, str(row["tradeId"]), str(row["orderId"]), qty, px, fee,
+                              "maker" if role == "MAKER" else "taker", ts_ms))
+    return tuple(out)
+
+
 def fetch_public_json(url: str, *, guard: EnvironmentGuard, timeout_s: int = 10) -> Any:
     """Unauthenticated GET of a documented Arcus *testnet* URL. Never a mainnet host."""
     from urllib.request import Request, urlopen
@@ -571,7 +618,7 @@ def fetch_ws_baseline_mid(guard: EnvironmentGuard, ws_url: str = TESTNET_WS,
     return mid
 
 
-__all__ = ["TESTNET_REST", "TESTNET_WS", "ArcusExecution", "arcus_scheme1_bytes", "arcus_scheme2_bytes",
+__all__ = ["TESTNET_REST", "TESTNET_WS", "ArcusExecution", "parse_arcus_fills", "arcus_scheme1_bytes", "arcus_scheme2_bytes",
            "fetch_bbo", "fetch_bbo_mid", "fetch_markets", "fetch_public_json", "fetch_ws_baseline",
            "fetch_ws_baseline_mid", "parse_bbo_mid", "parse_bbo_top", "parse_book_mid_from_levels",
            "parse_book_top_from_levels"]

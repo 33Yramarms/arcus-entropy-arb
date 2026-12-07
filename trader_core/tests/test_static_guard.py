@@ -33,7 +33,9 @@ def test_src_is_scanned() -> None:
             # Sprint 5C
             "lighter_rest.py",
             # Sprint 5C2
-            "order_align.py"} <= names
+            "order_align.py",
+            # Sprint 6A
+            "live_testnet.py"} <= names
 
 
 def test_no_float_anywhere_in_src() -> None:
@@ -157,7 +159,9 @@ PURE_MODULES = {"models.py", "evaluator.py", "risk.py", "registry.py", "registry
                 # Sprint 5B: shared decision cadence (still Sans-I/O)
                 "decision_loop.py",
                 # Sprint 5C: official Lighter REST parsers (no network)
-                "lighter_rest.py", "order_align.py"}
+                "lighter_rest.py", "order_align.py",
+                # Sprint 6A: testnet live session orchestration (asyncio only, no network import)
+                "live_testnet.py"}
 ASYNCIO_NET_ATTRS = {"open_connection", "start_server", "create_connection", "create_datagram_endpoint",
                      "sock_connect", "getaddrinfo", "open_unix_connection", "start_unix_server", "create_server"}
 
@@ -221,7 +225,9 @@ def test_paper_exchange_is_the_only_gateway_implementation() -> None:
                 methods = {n.name for n in node.body if isinstance(n, ast.FunctionDef)}
                 if GATEWAY_METHODS <= methods:
                     impls.append((path.name, node.name))
-    assert sorted(impls) == [("oms.py", "ExchangeGateway"), ("paper_exchange.py", "PaperExchange")], impls
+    # Sprint 6A: the testnet live runner adds ShadowGateway (zero venue orders) and LiveGateway (async bridge).
+    assert sorted(impls) == [("live_testnet.py", "LiveGateway"), ("live_testnet.py", "ShadowGateway"),
+                             ("oms.py", "ExchangeGateway"), ("paper_exchange.py", "PaperExchange")], impls
 
 
 def test_execution_stack_never_touches_transport_or_network() -> None:
@@ -312,7 +318,9 @@ def test_execution_adapter_is_protocol_only() -> None:
     # Sprint 5B: Protocol plus the three testnet adapters (no other implementations).
     assert sorted(impls) == [("exec_arcus.py", "ArcusExecution"), ("exec_base.py", "ExecutionAdapter"),
                              ("exec_hyperliquid.py", "HyperliquidExecution"),
-                             ("exec_lighter.py", "LighterExecution")], impls
+                             ("exec_lighter.py", "LighterExecution"),
+                             # Sprint 6A: shadow wrapper whose order verbs always raise
+                             ("live_testnet.py", "ShadowExecution")], impls
 
 
 def test_live_paper_script_has_no_order_path_to_network() -> None:

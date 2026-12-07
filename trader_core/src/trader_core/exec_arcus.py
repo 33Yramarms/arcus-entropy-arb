@@ -1,7 +1,8 @@
 """Arcus Testnet execution adapter (Sprint 5B). Network I/O lives only here; signing is Ed25519 via PyNaCl.
 
 Hosts (official docs.arcus.xyz, verified 2026-12-02): REST ``https://api.testnet.arcus.xyz``,
-WS ``wss://api.testnet.arcus.xyz/v1/ws``. Mainnet ``api.arcus.xyz`` is hard-denied by EnvironmentGuard.
+WS ``wss://api.testnet.arcus.xyz/v1/ws``. The mainnet host is denied by the default (testnet) EnvironmentGuard; Sprint 6C: only EnvironmentGuard("mainnet") with
+the ARCUS_MAINNET profile URLs passed explicitly builds a mainnet adapter (``environment == "mainnet"``).
 
 Signing (api-reference/authentication.md):
 * Scheme 1 (place/cancel): compact key-sorted JSON of engine integers, no whitespace; ``ad`` lowercased.
@@ -80,6 +81,10 @@ class ArcusExecution:
                  request_timeout_s: int = REQUEST_TIMEOUT_S) -> None:
         guard.check_endpoint(self.venue, rest_url)
         guard.check_endpoint(self.venue, ws_url)
+        # Sprint 6C: the adapter environment follows the guard ("testnet" default; "mainnet" only with
+        # EnvironmentGuard("mainnet"), whose check_endpoint admits only the ARCUS_MAINNET host). The testnet defaults
+        # above are refused by a mainnet guard, so a mainnet caller must pass the mainnet URLs explicitly.
+        self.environment = "mainnet" if getattr(guard, "is_mainnet", False) else "testnet"
         self.guard, self.clock, self.registry = guard, clock, registry
         self.rest_url, self.ws_url = rest_url.rstrip("/"), ws_url
         self.dry_run = dry_run
@@ -94,7 +99,7 @@ class ArcusExecution:
         pub = bytes(self._sk.verify_key).hex()
         if pub != self._api_key:
             # allow constructing with a matching pair only — mismatch is a caller error, not a network call
-            raise ValueError("ARCUS_TESTNET_API_KEY does not match the public half of ARCUS_TESTNET_SK")
+            raise ValueError("the Arcus API key does not match the public half of the Arcus secret (values not logged)")
         self._session: Any = None
         self._ws: Any = None
         self._events: list[ExchangeEvent] = []

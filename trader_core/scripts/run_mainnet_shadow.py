@@ -38,11 +38,12 @@ from trader_core.aggregator import MultiVenueAggregator, VenueRuntimeConfig  # n
 from trader_core.clock import SystemClock  # noqa: E402
 from trader_core.dec import dstr  # noqa: E402
 from trader_core.decision_loop import DecisionLoopConfig  # noqa: E402
-from trader_core.evaluator import EvaluatorConfig  # noqa: E402
+from trader_core.presets import mainnet_evaluator  # noqa: E402
 from trader_core.live_testnet import (LiveConfigError, SessionLimits, check_positive_int,  # noqa: E402
                                       check_q_usd)
 from trader_core.mainnet_shadow import (ARCUS_NATIVE, EnvironmentViolation, MainnetShadowError, build_shadow_session,  # noqa: E402
                                         check_registry_mainnet, live_market_ids, mainnet_guard, mainnet_report, mid_snapshot,
+                                        MODES_DEFAULT, RunStats, parse_modes,
                                         overlay_specs, spec_urls, to_markdown, ws_urls)
 from trader_core.models import PAIR_ARCUS_LIGHTER, VenueId  # noqa: E402
 from trader_core.oms import MemoryOmsStore  # noqa: E402
@@ -58,8 +59,10 @@ Fetch = Callable[[str], Any]
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--symbol", default="BTC")
+    ap.add_argument("--modes", default=MODES_DEFAULT, help="dual_taker | maker_a_taker_b | all (default maker_a_taker_b)")
+    ap.add_argument("--sample-ms", type=int, default=1_000, help="run-stats sampling cadence")
     ap.add_argument("--duration-s", type=int, default=60)
-    ap.add_argument("--q-usd", default="20", help="size of the logged (never sent) intended orders, <= 50")
+    ap.add_argument("--q-usd", default="15", help="size of the logged (never sent) intended orders, <= 50")
     ap.add_argument("--max-cycles", type=int, default=2)
     ap.add_argument("--hold-s", type=int, default=20)
     ap.add_argument("--every-s", type=int, default=30)
@@ -75,9 +78,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def validate(args: argparse.Namespace) -> tuple[SessionLimits, RiskLimits]:
+    try:
+        args.mode_tuple = parse_modes(args.modes)
+    except ValueError as exc:
+        raise LiveConfigError(str(exc)) from exc
     if args.symbol.upper() not in ARCUS_NATIVE:
         raise LiveConfigError(f"only {sorted(ARCUS_NATIVE)} is supported on the mainnet shadow runner")
-    for n in ("duration_s", "max_cycles", "hold_s", "every_s", "warmup_s", "decide_ms", "step_ms",
+    for n in ("sample_ms", "duration_s", "max_cycles", "hold_s", "every_s", "warmup_s", "decide_ms", "step_ms",
               "max_staleness_ms"):
         check_positive_int(f"--{n.replace('_', '-')}", getattr(args, n))
     lim = SessionLimits(q_usd=check_q_usd(args.q_usd), max_cycles=args.max_cycles,
@@ -142,7 +149,9 @@ async def run(args: argparse.Namespace, guard: Any, lim: SessionLimits, rl: Risk
                                   every_ms=args.every_s * 1000, decide_ms=args.decide_ms,
                                   warmup_ms=args.warmup_s * 1000, pairs=(PAIR_ARCUS_LIGHTER,))
     session = build_shadow_session(clock, registry, agg, MemoryOmsStore(), guard=guard, symbol=sym, limits=lim,
-                                   risk_limits=rl, loop_cfg=loop_cfg, evaluator=EvaluatorConfig())
+                                   risk_limits=rl, loop_cfg=loop_cfg,
+                                   evaluator=mainnet_evaluator(args.mode_tuple))
+    run_stats = RunStats(args.mode_tuple, rl.max_cross_venue_mid_diff_bps, sample_ms=args.sample_ms, q_usd=lim.q_usd)
     feed_events: Counter = Counter()
     transport = LiveTransport(agg, clock, urls=urls, venues=(A, L),
                               event_tap=lambda v, kind, _d: feed_events.update([f"{v.value}.{kind}"]))
@@ -156,6 +165,7 @@ async def run(args: argparse.Namespace, guard: Any, lim: SessionLimits, rl: Risk
 
     async def sleep(ms: int) -> None:
         await asyncio.sleep(ms / 1000)
+        run_stats.sample(session)
 
     ttask = asyncio.create_task(transport.run(tstop))
     try:
@@ -164,11 +174,12 @@ async def run(args: argparse.Namespace, guard: Any, lim: SessionLimits, rl: Risk
     finally:
         tstop.set()
         await asyncio.gather(ttask, return_exceptions=True)
-    stats = {v.value: {k: getattr(s.stats, k) for k in ("connects", "disconnects", "frames", "sent", "conn_errors",
+    feed_stats = {v.value: {k: getattr(s.stats, k) for k in ("connects", "disconnects", "frames", "sent", "conn_errors",
                                                          "last_error")}
              for v, s in transport.sessions.items()}
-    rep = mainnet_report(session, guard, notes=notes, cross_mid=last_mid,
-                         extra={"ws_urls": {v.value: u for v, u in urls.items()}, "feed_stats": stats,
+    rep = mainnet_report(session, guard, notes=notes, cross_mid=last_mid, stats=run_stats,
+                         modes=args.mode_tuple,
+                         extra={"ws_urls": {v.value: u for v, u in urls.items()}, "feed_stats": feed_stats,
                                 "feed_events": dict(feed_events), **meta})
     out = Path(args.out_dir)
     write_outputs(out, rep)
@@ -176,7 +187,8 @@ async def run(args: argparse.Namespace, guard: Any, lim: SessionLimits, rl: Risk
     cm = rep["cross_venue_mid"]
     print(f"[mainnet-shadow] stop={reason} exit={code} venue_orders_submitted={rep['venue_orders_submitted']} "
           f"intended={len(rep['intended_orders'])} rejects={rep['reject_codes']} mids={cm['mids']} "
-          f"diff_bps={cm['diff_bps']} out={out}")
+          f"diff_bps={cm['diff_bps']} max_mid_diff_bps={rep.get('max_mid_diff_bps')} "
+          f"divergence_rejects={rep['cross_venue_mid_divergence_rejects']} wear={rep.get('wear_by_mode')} out={out}")
     return code
 
 
@@ -190,7 +202,7 @@ def main(argv: list[str] | None = None, fetch: Fetch = public_get_json) -> int:
         print(f"[mainnet-shadow] refused: {exc}", file=sys.stderr)
         return 1
     notes.insert(0, f"mode=shadow(forced) env=mainnet symbol={args.symbol.upper()} q_usd={lim.q_usd} "
-                    f"max_cycles={lim.max_cycles} duration_s={args.duration_s} "
+                    f"modes={args.modes} max_cycles={lim.max_cycles} duration_s={args.duration_s} "
                     f"max_mid_diff_bps={rl.max_cross_venue_mid_diff_bps}")
     return asyncio.run(run(args, guard, lim, rl, registry, notes, meta))
 

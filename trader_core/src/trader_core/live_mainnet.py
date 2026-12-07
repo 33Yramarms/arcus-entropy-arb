@@ -105,6 +105,7 @@ class MainnetLiveLimits:
     reconcile_ms: int = 3_000
     step_ms: int = 250
     maker_timeout_ms: int = 10_000
+    close_mode: str = "dual_taker"
 
     def __post_init__(self) -> None:
         q = _dec("q_usd", self.q_usd)
@@ -114,6 +115,8 @@ class MainnetLiveLimits:
         _int("max_cycles", self.max_cycles, MAX_CYCLES_MAX)
         _int("duration_s", self.duration_s, DURATION_S_MAX)
         _int("maker_timeout_ms", self.maker_timeout_ms, 120_000)
+        if self.close_mode not in ("dual_taker", "maker_first"):
+            raise LiveConfigError("close_mode must be 'dual_taker' or 'maker_first'")
         s = _dec("slippage_bps", self.slippage_bps)
         if s < ZERO or s > Decimal(500):
             raise LiveConfigError("slippage_bps must be in [0, 500]")
@@ -253,7 +256,7 @@ def build_live_session(clock: Clock, registry: InstrumentRegistry, agg: MultiVen
         dms.risk = risk
     s = TestnetLiveSession(clock, registry, agg, store, mode="live", symbol=symbol, limits=limits.session_limits(),
                            adapters=adapters, fill_sources=fill_sources, dms=dms, evaluator=evaluator,
-                           loop_cfg=loop_cfg, risk=risk, maker_timeout_ms=limits.maker_timeout_ms)
+                           loop_cfg=loop_cfg, risk=risk, maker_timeout_ms=limits.maker_timeout_ms, close_mode=limits.close_mode)
     if not isinstance(s.gateway, LiveGateway):
         raise EnvironmentViolation("mainnet live session must use the LiveGateway")
     s.metrics.source = "mainnet websockets (live)"

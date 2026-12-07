@@ -81,6 +81,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--duration-s", type=int, default=DURATION_S_DEFAULT, help="hard max 600")
     ap.add_argument("--slippage-bps", default="50")
     ap.add_argument("--maker-timeout-s", type=int, default=10)
+    ap.add_argument("--close-mode", default="dual_taker", help="dual_taker | maker_first")
     ap.add_argument("--hold-s", type=int, default=20)
     ap.add_argument("--every-s", type=int, default=30)
     ap.add_argument("--warmup-s", type=int, default=5)
@@ -109,7 +110,7 @@ def validate(args: argparse.Namespace) -> tuple[MainnetLiveLimits, RiskLimits, t
         check_positive_int(f"--{n.replace('_', '-')}", getattr(args, n))
     lim = MainnetLiveLimits(q_usd=args.q_usd, max_cycles=args.max_cycles, duration_s=args.duration_s,
                             slippage_bps=args.slippage_bps, reconcile_ms=args.reconcile_ms, step_ms=args.step_ms,
-                            maker_timeout_ms=args.maker_timeout_s * 1000)
+                            maker_timeout_ms=args.maker_timeout_s * 1000, close_mode=args.close_mode)
     try:
         rl = RiskLimits(max_staleness_ms=args.max_staleness_ms,
                         max_cross_venue_mid_diff_bps=Decimal(str(args.max_mid_diff_bps)))

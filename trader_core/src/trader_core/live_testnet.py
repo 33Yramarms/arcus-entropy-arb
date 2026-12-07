@@ -399,7 +399,7 @@ class TestnetLiveSession:
                  evaluator: EvaluatorConfig | None = None, risk_limits: RiskLimits | None = None,
                  loop_cfg: DecisionLoopConfig | None = None,
                  peg_fn: Callable[[], StablecoinPegState | None] | None = None,
-                 risk: RiskEngine | None = None, maker_timeout_ms: int | None = None) -> None:
+                 risk: RiskEngine | None = None, maker_timeout_ms: int | None = None, close_mode: str = "dual_taker") -> None:
         if mode not in ("shadow", "live"):
             raise LiveConfigError("mode must be 'shadow' or 'live'")
         self.clock, self.registry, self.agg, self.mode, self.symbol = clock, registry, agg, mode, symbol.upper()
@@ -432,7 +432,7 @@ class TestnetLiveSession:
                                   CoordinatorConfig(taker_limit_slippage_bps=self.lim.slippage_bps,
                                                     emergency_limit_slippage_bps=max(self.lim.slippage_bps,
                                                                                      Decimal(50)),
-                                                    close_mode="dual_taker",
+                                                    close_mode=close_mode,
                                                     # Sprint 6C: optional (None = the CoordinatorConfig default)
                                                     **({} if maker_timeout_ms is None
                                                        else {"maker_timeout_ms": maker_timeout_ms})),

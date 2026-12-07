@@ -240,3 +240,20 @@ def test_query_fills_dry_run_opens_no_socket() -> None:
                         secret_hex=bytes(k).hex(), api_key_hex=bytes(k.verify_key).hex(),
                         address="0x" + "11" * 20, account_index=0, dry_run=True)
     assert asyncio.run(ad.query_fills(market="BTC-USD")) == ()
+
+
+def test_sprint6c_mainnet_adapter_only_with_mainnet_guard_and_profile_urls() -> None:
+    from trader_core.exec_base import ARCUS_MAINNET, EnvironmentViolation
+    sk, pub = _throwaway()
+    kw = dict(secret_hex=sk, api_key_hex=pub, address="0x" + "ab" * 20, account_index=0, dry_run=True)
+    assert _exec().environment == "testnet"                                   # default unchanged
+    g = EnvironmentGuard("mainnet")
+    ad = ArcusExecution(g, FakeClock(T0), make_registry(), rest_url=ARCUS_MAINNET.rest_url,
+                        ws_url=ARCUS_MAINNET.ws_url, **kw)
+    assert ad.environment == "mainnet"
+    g.check_adapter(ad, (ad.rest_url, ad.ws_url))
+    with pytest.raises(EnvironmentViolation):                                 # mainnet guard refuses testnet defaults
+        ArcusExecution(g, FakeClock(T0), make_registry(), **kw)
+    with pytest.raises(EnvironmentViolation):                                 # testnet guard refuses mainnet URLs
+        ArcusExecution(EnvironmentGuard(), FakeClock(T0), make_registry(), rest_url=ARCUS_MAINNET.rest_url,
+                       ws_url=ARCUS_MAINNET.ws_url, **kw)

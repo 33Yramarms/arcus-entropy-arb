@@ -28,7 +28,7 @@ from typing import Callable, Mapping
 
 from trader_core.aggregator import VenueRuntimeConfig
 from trader_core.evaluator import EvaluatorConfig
-from trader_core.models import VenueId
+from trader_core.models import ExecutionMode, VenueId
 from trader_core.registry import LIGHTER_TIERS, InstrumentRegistry, SpecError
 from trader_core.risk import RiskLimits
 
@@ -68,6 +68,27 @@ def green_poke_1(lighter_tier: str = "standard") -> DeploymentPreset:
                                    "Arcus 17 ms / Lighter 153 ms / Hyperliquid 420 ms")
 
 
+# Sprint 6C: mainnet fee figures for the Arcus maker / Lighter taker comparison.
+# USER-PROVIDED (t48u): Arcus maker 1.5 bps, Lighter taker 0 bps.
+#   Arcus: consistent with the public mainnet GET /v1/markets BTC-USD row ``effectiveMakerFeePpm = 150``
+#          (150 ppm = 1.5 bps) observed 2026-12-07 (docs_snapshot/sprint6b_mainnet_public_specs_20261207.md).
+#   Lighter: consistent with the public mainnet orderBookDetails BTC row ``taker_fee = "0.0000"`` (Standard tier);
+#            the unit / tier semantics of that raw field are not confirmed. # TODO: VERIFY_FROM_DOCS
+# Every other fee (e.g. the Arcus taker leg of DUAL_TAKER) stays on the registry tier.
+MAINNET_USER_MAKER_FEE_BPS: Mapping[VenueId, Decimal] = MappingProxyType({VenueId.ARCUS: Decimal("1.5")})
+MAINNET_USER_TAKER_FEE_BPS: Mapping[VenueId, Decimal] = MappingProxyType({VenueId.LIGHTER: Decimal(0)})
+MAINNET_FEE_SOURCE = ("user-provided (t48u): Arcus maker 1.5 bps, Lighter taker 0 bps; Arcus matches public "
+                      "effectiveMakerFeePpm=150; Lighter raw taker_fee semantics TODO: VERIFY_FROM_DOCS")
+
+
+def mainnet_evaluator(execution_modes: tuple[ExecutionMode, ...]) -> EvaluatorConfig:
+    """green-poke-1 latency calibration + the user-provided mainnet maker / taker fee overrides."""
+    return EvaluatorConfig(network_latency_ms=GREEN_POKE_1_NETWORK_MS, latency_bps_per_ms=Decimal("0.0025"),
+                           execution_modes=tuple(execution_modes), maker_fee_bps=MAINNET_USER_MAKER_FEE_BPS,
+                           taker_fee_bps=MAINNET_USER_TAKER_FEE_BPS)
+
+
 PRESETS: Mapping[str, Callable[[str], DeploymentPreset]] = MappingProxyType({"green-poke-1": green_poke_1})
 
-__all__ = ["GREEN_POKE_1_NETWORK_MS", "PRESETS", "DeploymentPreset", "green_poke_1"]
+__all__ = ["GREEN_POKE_1_NETWORK_MS", "MAINNET_FEE_SOURCE", "MAINNET_USER_MAKER_FEE_BPS", "MAINNET_USER_TAKER_FEE_BPS",
+           "PRESETS", "DeploymentPreset", "green_poke_1", "mainnet_evaluator"]

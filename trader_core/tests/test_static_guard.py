@@ -37,7 +37,9 @@ def test_src_is_scanned() -> None:
             # Sprint 6A
             "live_testnet.py",
             # Sprint 6B
-            "mainnet_shadow.py"} <= names
+            "mainnet_shadow.py",
+            # Sprint 6C
+            "live_mainnet.py"} <= names
 
 
 def test_no_float_anywhere_in_src() -> None:
@@ -165,7 +167,9 @@ PURE_MODULES = {"models.py", "evaluator.py", "risk.py", "registry.py", "registry
                 # Sprint 6A: testnet live session orchestration (asyncio only, no network import)
                 "live_testnet.py",
                 # Sprint 6B: mainnet read-only shadow helpers (no network import, no credentials)
-                "mainnet_shadow.py"}
+                "mainnet_shadow.py",
+                # Sprint 6C: mainnet controlled-live admission orchestration (adapters injected, no network import)
+                "live_mainnet.py"}
 ASYNCIO_NET_ATTRS = {"open_connection", "start_server", "create_connection", "create_datagram_endpoint",
                      "sock_connect", "getaddrinfo", "open_unix_connection", "start_unix_server", "create_server"}
 
@@ -390,4 +394,80 @@ def test_mainnet_shadow_has_no_testnet_host_and_no_adapter_class() -> None:
         for ln, s in _string_constants(path):
             assert not any(h in s for h in TESTNET_HOSTS + MAINNET_HOSTS), f"{path}:{ln}: {s!r}"
         classes = [n.name for n in ast.walk(ast.parse(path.read_text())) if isinstance(n, ast.ClassDef)]
-        assert classes in ([], ["MainnetShadowError"]), classes
+        assert set(classes) <= {"MainnetShadowError", "RunStats"}, classes      # no adapter / gateway class
+
+
+# ------------------------------------------------------------------ Sprint 6C: testnet <-> mainnet never cross
+TESTNET_SCRIPTS = {"run_testnet_smoke.py", "run_testnet_live.py"}
+MAINNET_FILES = {"run_mainnet_shadow.py", "run_mainnet_live.py", "mainnet_shadow.py", "live_mainnet.py"}
+# the one testnet constant a mainnet module may name: to REFUSE it (mainnet_shadow.check_registry_mainnet)
+MAINNET_REFUSAL_ONLY_NAMES = {"mainnet_shadow.py": {"LIGHTER_RH_TESTNET_BTC_MARKET_ID"}}
+
+
+def _names(tree: ast.AST) -> set[str]:
+    out: set[str] = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name):
+            out.add(n.id)
+        elif isinstance(n, ast.Attribute):
+            out.add(n.attr)
+        elif isinstance(n, ast.ImportFrom):
+            out |= {a.name for a in n.names} | {a.asname for a in n.names if a.asname}
+            out.add(n.module or "")
+        elif isinstance(n, ast.Import):
+            out |= {a.name for a in n.names}
+    return out
+
+
+def test_testnet_scripts_never_reference_mainnet_profiles() -> None:
+    for path in SCRIPTS + SRC:
+        if path.name not in TESTNET_SCRIPTS | {"live_testnet.py"}:
+            continue
+        tree = ast.parse(path.read_text())
+        names = _names(tree)
+        # deny-lists (``*MAINNET_DENIED*``) name mainnet only to refuse it; profiles / guard modes are never named
+        refs = sorted(n for n in names if "MAINNET" in n.upper() and "DENIED" not in n.upper() and n != "is_mainnet")
+        assert not refs, (path, refs)
+        assert not [n for n in names if "mainnet_shadow" in n or "live_mainnet" in n], path
+        for node in ast.walk(tree):                        # EnvironmentGuard is only ever built in testnet mode
+            if isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) == \
+                    "EnvironmentGuard":
+                args = [a.value for a in node.args if isinstance(a, ast.Constant)] + [
+                    k.value.value for k in node.keywords if isinstance(k.value, ast.Constant)]
+                assert all(a == "testnet" for a in args), f"{path}:{node.lineno}: EnvironmentGuard{args}"
+        for ln, s in _string_constants(path):
+            assert not any(h in s for h in MAINNET_HOSTS), f"{path}:{ln}"
+
+
+def test_mainnet_files_never_fall_back_to_testnet_params() -> None:
+    seen = set()
+    for path in SCRIPTS + SRC:
+        if path.name not in MAINNET_FILES:
+            continue
+        seen.add(path.name)
+        tree = ast.parse(path.read_text())
+        allowed = MAINNET_REFUSAL_ONLY_NAMES.get(path.name, set())
+        bad_names = [n for n in _names(tree) if "TESTNET" in n and n not in allowed]
+        assert not bad_names, f"{path}: testnet names {bad_names}"
+        for ln, s in _string_constants(path):
+            assert not any(h in s for h in TESTNET_HOSTS), f"{path}:{ln}: testnet host {s!r}"
+            assert "_TESTNET_" not in s and not s.startswith("TESTNET_"), f"{path}:{ln}: testnet env name {s!r}"
+            if "://" in s:
+                assert "testnet" not in s.lower(), f"{path}:{ln}: testnet URL {s!r}"
+        ints = [(n.lineno, n.value) for n in ast.walk(tree) if isinstance(n, ast.Constant)
+                and isinstance(n.value, int) and not isinstance(n.value, bool)]
+        assert not [x for x in ints if x[1] in (300, 4096, 466324)], f"{path}: testnet chain / market id {ints}"
+    assert seen == MAINNET_FILES
+
+
+def test_mainnet_live_script_reads_credentials_only_from_the_environment() -> None:
+    path = ROOT / "scripts" / "run_mainnet_live.py"
+    tree = ast.parse(path.read_text())
+    names = _names(tree)
+    assert "load_dotenv" not in names and "dotenv" not in names
+    text = path.read_text()
+    assert ".env" not in [s for _ln, s in _string_constants(path)]
+    assert "read_text()" not in text.split("def write_outputs")[0]       # no file read before outputs
+    assert "LocalHttpLighterSigner" in text and "OfficialLighterSigner" not in text   # keys stay in the Go signer
+    live = (ROOT / "src" / "trader_core" / "live_mainnet.py").read_text()
+    assert "Q_USD_MAX = Decimal(30)" in live and "MAX_CYCLES_MAX = 3" in live and "DURATION_S_MAX = 600" in live

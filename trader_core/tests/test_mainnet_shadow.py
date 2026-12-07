@@ -77,7 +77,7 @@ def test_script_and_module_never_read_env_or_name_secrets() -> None:
         for n in ast.walk(_tree(path)):
             if isinstance(n, (ast.Import, ast.ImportFrom)):
                 names = [a.name for a in n.names] + [getattr(n, "module", None) or ""]
-                assert not [x for x in names if "Execution" in x or x.endswith(("exec_arcus", "exec_lighter",
+                assert not [x for x in names if x.endswith(("Execution", "exec_arcus", "exec_lighter",
                                                                                 "exec_hyperliquid"))]
 
 
@@ -252,3 +252,99 @@ def test_report_files_are_written(tmp_path: pathlib.Path) -> None:
     md = (tmp_path / "mainnet_shadow_report.md").read_text()
     assert "Mainnet read-only shadow report" in md and "credentials read: **0**" in md
     assert (tmp_path / "intended_orders.jsonl").exists()
+
+
+# ------------------------------------------------------------------ Sprint 6C: --modes, run stats, maker assumption
+from trader_core.mainnet_shadow import MAKER_SHADOW_ASSUMPTION, RunStats, parse_modes  # noqa: E402
+from trader_core.models import ExecutionMode as EM  # noqa: E402
+from trader_core.presets import mainnet_evaluator  # noqa: E402
+
+
+def test_parse_modes() -> None:
+    assert parse_modes("dual_taker") == (EM.DUAL_TAKER,)
+    assert parse_modes("maker_a_taker_b") == (EM.MAKER_A_TAKER_B,)
+    assert parse_modes("all") == (EM.DUAL_TAKER, EM.MAKER_A_TAKER_B)
+    for bad in ("", "maker", "MAKER_B_TAKER_A", "dual"):
+        with pytest.raises(ValueError):
+            parse_modes(bad)
+    assert script.parse_args([]).modes == "maker_a_taker_b"
+    assert script.main(["--modes", "nope"], lambda u: (_ for _ in ()).throw(AssertionError("net"))) == 1
+
+
+def test_mainnet_evaluator_uses_user_fees() -> None:
+    ev = mainnet_evaluator((EM.MAKER_A_TAKER_B,))
+    assert ev.maker_fee_bps[A] == D("1.5") and ev.taker_fee_bps[L] == D(0)
+    assert ev.execution_modes == (EM.MAKER_A_TAKER_B,)
+
+
+def _mode_session(w: World, modes: tuple) -> Any:
+    risk = RiskLimits(max_staleness_ms=60_000, max_single_round_trip_wear_bps=D(10_000),
+                      max_daily_wear_budget_usd=D(1_000))
+    lc = DecisionLoopConfig(q_usd=D(15), hold_ms=4_000, every_ms=6_000, warmup_ms=1_000, basis_min_samples=1,
+                            pairs=(PAIR_ARCUS_LIGHTER,))
+    return build_shadow_session(w.clock, w.registry, w.agg, MemoryOmsStore(), guard=mainnet_guard(),
+                                limits=SessionLimits(q_usd=D(15), duration_ms=15_000, reconcile_ms=500,
+                                                     terminal_poll_ms=2_000),
+                                risk_limits=risk, loop_cfg=lc, evaluator=mainnet_evaluator(modes))
+
+
+def _run_sampled(s: Any, w: World, stats: RunStats) -> None:
+    async def sleep(ms: int) -> None:
+        w.clock.advance(ms)
+        w.tick_arcus()
+        w.tick_hl()
+        w.tick_lighter()
+        stats.sample(s)
+
+    async def go() -> None:
+        await s.run(asyncio.Event(), sleep)
+    asyncio.run(go())
+
+
+def test_modes_all_reports_wear_for_both_modes_and_max_mid_diff() -> None:
+    w = World(px={A: "60000", H: "60000", L: "60030"})
+    modes = parse_modes("all")
+    s = _mode_session(w, modes)
+    stats = RunStats(modes, D(100), sample_ms=1_000, q_usd=D(15))
+    _run_sampled(s, w, stats)
+    rep = mainnet_report(s, mainnet_guard(), stats=stats, modes=modes)
+    wm = rep["wear_by_mode"]
+    assert set(wm) == {"DUAL_TAKER", "MAKER_A_TAKER_B"}
+    for m in wm.values():
+        assert m["samples"] > 0 and D(m["min_wear_bps"]) <= D(m["avg_wear_bps"]) <= D(m["max_wear_bps"])
+    assert D(wm["MAKER_A_TAKER_B"]["avg_wear_bps"]) < D(wm["DUAL_TAKER"]["avg_wear_bps"])   # maker 1.5 vs taker 4.5
+    assert D(rep["max_mid_diff_bps"]) == D("5.00") or D("4.9") < D(rep["max_mid_diff_bps"]) < D("5.1")
+    assert rep["cross_venue_mid_divergence_rejects"] == 0 and rep["venue_orders_submitted"] == 0
+    md = to_markdown(rep)
+    assert "max_wear_bps" in md and "Maker-leg assumption" in md and MAKER_SHADOW_ASSUMPTION in md
+
+
+def test_maker_mode_shadow_rests_post_only_at_the_arcus_touch_and_never_hedges() -> None:
+    w = World()
+    modes = parse_modes("maker_a_taker_b")
+    s = _mode_session(w, modes)
+    stats = RunStats(modes, D(100))
+    _run_sampled(s, w, stats)
+    rep = mainnet_report(s, mainnet_guard(), stats=stats, modes=modes)
+    rows = rep["intended_orders"]
+    assert rows, "the maker intent must be logged"
+    makers = [r for r in rows if r["tif"] == "POST_ONLY"]
+    assert makers and all(r["venue"] == "arcus" for r in makers)
+    book = w.agg.state().book(A, "BTC")
+    for r in makers:                                   # at the touch: buy at best bid / sell at best ask
+        assert D(r["price"]) in (book.best_bid, book.best_ask)
+    assert not [r for r in rows if r["venue"] == "lighter" and not r["reduce_only"]]   # no hedge without a fill
+    assert rep["venue_orders_submitted"] == 0 and rep["maker_shadow_assumption"] == MAKER_SHADOW_ASSUMPTION
+    assert rep["wear_by_mode"]["MAKER_A_TAKER_B"]["samples"] > 0
+
+
+def test_divergence_rejects_are_counted_in_the_report() -> None:
+    w = World(px={A: "60000", H: "60000", L: "60800"})
+    modes = parse_modes("all")
+    s = _mode_session(w, modes)
+    stats = RunStats(modes, D(100))
+    _run_sampled(s, w, stats)
+    rep = mainnet_report(s, mainnet_guard(), stats=stats, modes=modes)
+    assert rep["cross_venue_mid_divergence_rejects"] > 0
+    assert rep["run_stats"]["breaker_would_reject_samples"] == rep["run_stats"]["mid_samples"] > 0
+    assert D(rep["max_mid_diff_bps"]) > 100 and rep["intended_orders"] == []

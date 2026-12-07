@@ -208,7 +208,9 @@ class EnvironmentViolation(RuntimeError):
     """Refused: not testnet, a mainnet endpoint / chain id, or an endpoint that is not a known testnet host."""
 
 
-REQUIRED_ENV = "testnet"
+REQUIRED_ENV = "testnet"                     # default / backward-compatible mode
+MAINNET_ENV = "mainnet"                      # Sprint 6B: explicit opt-in only (EnvironmentGuard("mainnet"))
+SUPPORTED_ENVS: frozenset[str] = frozenset({REQUIRED_ENV, MAINNET_ENV})
 # Hard-coded mainnet deny list (a host is denied if it, or ANY parent domain of it, is listed).
 # Sprint 5C: ``api.rh.lighter.xyz`` was already listed in 5A/5B; the official RH mainnet WSS URL
 # ``wss://api.rh.lighter.xyz/stream`` is denied by that same host match and is listed explicitly below.
@@ -230,6 +232,24 @@ TESTNET_HOSTS: dict[VenueId, frozenset[str]] = {
     VenueId.LIGHTER: frozenset({"api.rh-testnet.lighter.xyz", "api.testnet.lighter.xyz"}),
 }
 TESTNET_CHAIN_IDS: dict[VenueId, frozenset[int]] = {VenueId.LIGHTER: frozenset({300})}
+
+# Sprint 6B mainnet mode (EnvironmentGuard("mainnet") only). Lighter on Robinhood Chain mainnet (chain 466324,
+# api.rh.lighter.xyz) stays refused in BOTH modes; mainnet mode refuses every testnet host and chain id 300.
+RH_MAINNET_DENIED_HOSTS: frozenset[str] = frozenset({"api.rh.lighter.xyz", "rh.lighter.xyz"})
+ALWAYS_DENIED_CHAIN_IDS: frozenset[int] = frozenset({466324})
+MAINNET_MODE_DENIED_CHAIN_IDS: frozenset[int] = frozenset({300}) | ALWAYS_DENIED_CHAIN_IDS
+# Trading venues allowed in mainnet mode (exact host match; REST + WS share the host).
+MAINNET_HOSTS: dict[VenueId, frozenset[str]] = {
+    VenueId.ARCUS: frozenset({"api.arcus.xyz"}),
+    VenueId.LIGHTER: frozenset({"mainnet.zklighter.elliot.ai"}),
+}
+MAINNET_CHAIN_IDS: dict[VenueId, frozenset[int]] = {VenueId.LIGHTER: frozenset({304})}
+# Explicit list of PUBLIC, read-only market-data hosts usable in mainnet mode via
+# EnvironmentGuard.check_market_data_endpoint ONLY (never via check_endpoint, i.e. never for execution).
+MAINNET_PUBLIC_MARKET_DATA_HOSTS: frozenset[str] = frozenset({
+    "api.hyperliquid.xyz",                 # Hyperliquid public /info + /ws market data
+    "api.kraken.com",                      # Kraken public Ticker (stablecoin peg feed)
+})
 
 # Official api-keys.md: 0-3 reserved for Lighter apps; use 4-254 on classic Lighter.
 # Official Robinhood Chain overview: 157 is also reserved on RH; usable 4-156 or 158-254.
@@ -277,9 +297,16 @@ HYPERLIQUID_TESTNET = DeploymentProfile(
     "wss://api.hyperliquid-testnet.xyz/ws",
     None,
 )
+# Sprint 6B mainnet profiles (usable only through EnvironmentGuard("mainnet"); a testnet guard refuses them).
+ARCUS_MAINNET = DeploymentProfile("arcus_mainnet", VenueId.ARCUS, "https://api.arcus.xyz", "wss://api.arcus.xyz/v1/ws",
+                                  None)
+LIGHTER_MAINNET = DeploymentProfile("lighter_mainnet", VenueId.LIGHTER, "https://mainnet.zklighter.elliot.ai",
+                                    "wss://mainnet.zklighter.elliot.ai/stream", 304)
 DEFAULT_LIGHTER_PROFILE = LIGHTER_RH_TESTNET
+DEFAULT_LIGHTER_MAINNET_PROFILE = LIGHTER_MAINNET
 DEPLOYMENT_PROFILES: tuple[DeploymentProfile, ...] = (
     LIGHTER_RH_TESTNET, LIGHTER_CLASSIC_TESTNET, ARCUS_TESTNET, HYPERLIQUID_TESTNET,
+    ARCUS_MAINNET, LIGHTER_MAINNET,
 )
 DEPLOYMENT_PROFILES_BY_NAME: dict[str, DeploymentProfile] = {p.name: p for p in DEPLOYMENT_PROFILES}
 
@@ -339,17 +366,63 @@ def is_mainnet_host(host: str) -> bool:
     return any(h in MAINNET_DENIED_HOSTS for h in _parents(host)) or "mainnet" in host.split(".")
 
 
-class EnvironmentGuard:
-    """Sprint 5B gate. ``EnvironmentGuard("testnet")`` or raise; then every endpoint / chain id goes through it."""
+def is_testnet_host(host: str) -> bool:
+    """Any documented testnet host, or any label containing ``testnet`` (fail closed for mainnet mode)."""
+    known = frozenset().union(*TESTNET_HOSTS.values())
+    return host in known or any("testnet" in lb for lb in host.split("."))
 
-    def __init__(self, env: str) -> None:
-        if not isinstance(env, str) or env != REQUIRED_ENV:
-            raise EnvironmentViolation(f"env must be exactly {REQUIRED_ENV!r}, got {env!r}")
+
+def is_rh_mainnet_host(host: str) -> bool:
+    return any(h in RH_MAINNET_DENIED_HOSTS for h in _parents(host))
+
+
+class EnvironmentGuard:
+    """Sprint 5B gate; Sprint 6B adds an explicit mainnet mode.
+
+    ``EnvironmentGuard()`` / ``EnvironmentGuard("testnet")``: unchanged testnet lock (every mainnet host, chain ids
+    304 and 466324 refused). ``EnvironmentGuard("mainnet")``: only ``MAINNET_HOSTS`` (Arcus / Lighter mainnet) via
+    :meth:`check_endpoint`, plus the explicit ``MAINNET_PUBLIC_MARKET_DATA_HOSTS`` via
+    :meth:`check_market_data_endpoint`; every testnet host, Lighter-on-Robinhood mainnet and chain ids 300 / 466324
+    refused. Any other ``env`` raises."""
+
+    def __init__(self, env: str = REQUIRED_ENV) -> None:
+        if not isinstance(env, str) or env not in SUPPORTED_ENVS:
+            raise EnvironmentViolation(f"env must be exactly one of {sorted(SUPPORTED_ENVS)!r}, got {env!r}")
         self.env = env
 
-    def check_endpoint(self, venue: VenueId, url: str) -> str:
-        """Return the normalised host if ``url`` is a documented testnet host of ``venue``; raise otherwise."""
+    @property
+    def is_mainnet(self) -> bool:
+        return self.env == MAINNET_ENV
+
+    def _check_mainnet_host(self, venue: VenueId | None, host: str, *, market_data: bool) -> str:
+        if is_rh_mainnet_host(host):
+            raise EnvironmentViolation(f"Lighter-on-Robinhood mainnet endpoint refused in every mode: {host}")
+        if is_testnet_host(host):
+            raise EnvironmentViolation(f"TESTNET endpoint refused in mainnet mode: {host}")
+        allowed = set(MAINNET_HOSTS.get(venue, frozenset())) if venue is not None else set().union(
+            *MAINNET_HOSTS.values())
+        if market_data:
+            allowed |= MAINNET_PUBLIC_MARKET_DATA_HOSTS
+        if host not in allowed:
+            what = "public market-data" if market_data else f"{venue.value if venue else '?'} mainnet"
+            raise EnvironmentViolation(f"{host} is not an allowed {what} host ({sorted(allowed)})")
+        return host
+
+    def check_market_data_endpoint(self, url: str, venue: VenueId | None = None) -> str:
+        """Read-only market-data gate. Testnet mode: same as :meth:`check_endpoint` (``venue`` required).
+        Mainnet mode: the venue's mainnet host or one of ``MAINNET_PUBLIC_MARKET_DATA_HOSTS``."""
+        if not self.is_mainnet:
+            if venue is None:
+                raise EnvironmentViolation("testnet market-data check needs a venue")
+            return self.check_endpoint(venue, url)
         _scheme, host = normalise_host(url)
+        return self._check_mainnet_host(venue, host, market_data=True)
+
+    def check_endpoint(self, venue: VenueId, url: str) -> str:
+        """Return the normalised host if ``url`` is an allowed host of ``venue`` for this mode; raise otherwise."""
+        _scheme, host = normalise_host(url)
+        if self.is_mainnet:
+            return self._check_mainnet_host(venue, host, market_data=False)
         if is_mainnet_host(host):
             raise EnvironmentViolation(f"MAINNET endpoint refused for {venue.value}: {host}")
         if host not in TESTNET_HOSTS[venue]:
@@ -360,6 +433,13 @@ class EnvironmentGuard:
     def check_chain_id(self, venue: VenueId, chain_id: Any) -> int:
         if not isinstance(chain_id, int) or isinstance(chain_id, bool):
             raise EnvironmentViolation(f"chain id must be an int, got {chain_id!r}")
+        if self.is_mainnet:
+            if chain_id in MAINNET_MODE_DENIED_CHAIN_IDS:
+                raise EnvironmentViolation(f"chain id {chain_id} refused in mainnet mode for {venue.value}")
+            allowed_m = MAINNET_CHAIN_IDS.get(venue)
+            if allowed_m is None or chain_id not in allowed_m:
+                raise EnvironmentViolation(f"chain id {chain_id} is not a documented {venue.value} mainnet chain id")
+            return chain_id
         if chain_id in MAINNET_DENIED_CHAIN_IDS:
             raise EnvironmentViolation(f"MAINNET chain id {chain_id} refused for {venue.value}")
         allowed = TESTNET_CHAIN_IDS.get(venue)
@@ -369,14 +449,15 @@ class EnvironmentGuard:
 
     def check_adapter(self, adapter: Any, endpoints: tuple[str, ...], chain_id: int | None = None) -> None:
         """Gate for a 5B adapter instance: its declared environment, every endpoint and (Lighter) chain id."""
-        if getattr(adapter, "environment", None) != REQUIRED_ENV:
-            raise EnvironmentViolation(f"adapter environment {getattr(adapter, 'environment', None)!r} != testnet")
+        if getattr(adapter, "environment", None) != self.env:
+            raise EnvironmentViolation(f"adapter environment {getattr(adapter, 'environment', None)!r} != {self.env}")
         venue = adapter.venue
         if not endpoints:
             raise EnvironmentViolation("adapter declares no endpoint")
         for u in endpoints:
             self.check_endpoint(venue, u)
-        if venue in TESTNET_CHAIN_IDS or chain_id is not None:
+        chain_ids = MAINNET_CHAIN_IDS if self.is_mainnet else TESTNET_CHAIN_IDS
+        if venue in chain_ids or chain_id is not None:
             self.check_chain_id(venue, chain_id)
         rest = [u for u in endpoints if u.lower().startswith("https://")]
         ws = [u for u in endpoints if u.lower().startswith("wss://")]
@@ -471,7 +552,10 @@ def install_redaction(logger: logging.Logger | None = None) -> RedactingFilter:
     return f
 
 
-__all__ = ["ALLOWED_SCHEMES", "ARCUS_TESTNET", "DEFAULT_LIGHTER_PROFILE", "DEPLOYMENT_PROFILES",
+__all__ = ["ALLOWED_SCHEMES", "ALWAYS_DENIED_CHAIN_IDS", "ARCUS_MAINNET", "DEFAULT_LIGHTER_MAINNET_PROFILE",
+           "LIGHTER_MAINNET", "MAINNET_CHAIN_IDS", "MAINNET_ENV", "MAINNET_HOSTS", "MAINNET_MODE_DENIED_CHAIN_IDS",
+           "MAINNET_PUBLIC_MARKET_DATA_HOSTS", "RH_MAINNET_DENIED_HOSTS", "SUPPORTED_ENVS", "is_rh_mainnet_host",
+           "is_testnet_host", "ARCUS_TESTNET", "DEFAULT_LIGHTER_PROFILE", "DEPLOYMENT_PROFILES",
            "DEPLOYMENT_PROFILES_BY_NAME", "HYPERLIQUID_TESTNET", "LIGHTER_ALLOWED_API_KEY_INDEXES",
            "LIGHTER_CLASSIC_TESTNET", "LIGHTER_RESERVED_API_KEY_INDEXES", "LIGHTER_RH_TESTNET",
            "MAINNET_DENIED_CHAIN_IDS", "MAINNET_DENIED_HOSTS", "MAINNET_DENIED_WSS", "RATE_LIMIT_CODES", "REDACTED",

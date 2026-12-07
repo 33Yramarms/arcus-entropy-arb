@@ -427,6 +427,15 @@ async def _hl_info(session: aiohttp.ClientSession, body: dict[str, Any]) -> Any:
         return loads(await r.read())
 
 
+async def public_get_json(url: str) -> Any:
+    """Sprint 6B: one unauthenticated ``GET`` of an https URL (no headers beyond the defaults, no cookies, no body).
+    Callers must have passed the URL through ``EnvironmentGuard.check_market_data_endpoint`` first."""
+    if not url.startswith("https://") or "@" in url.split("/", 3)[2]:
+        raise ValueError("public_get_json: https only, no credentials in the URL")
+    async with aiohttp.ClientSession() as s:
+        return await _get_json(s, url)
+
+
 async def fetch_spec_bodies(clock: Clock, hl_dexes: tuple[str, ...] = ("", "io")) -> SpecBodies:
     """GET Arcus ``/v1/markets``, HL ``metaAndAssetCtxs`` (per dex) + ``spotMeta`` (collateral token names) and
     Lighter ``/orderBookDetails``. Read-only, unauthenticated."""

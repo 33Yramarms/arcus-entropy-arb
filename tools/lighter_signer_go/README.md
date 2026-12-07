@@ -24,3 +24,17 @@ the trade index), or when the same index is given with two different keys.
 
 Full green-poke-1 build, run, `.env`, and smoke commands are in
 [`../../trader_core/README.md`](../../trader_core/README.md) (Sprint 5C2 section).
+
+## Environments (Sprint 6B)
+
+`LIGHTER_SIGNER_ENV` selects the environment. It defaults to `testnet`, and only the exact values `testnet` or `mainnet` are accepted.
+
+| env | locked chain | refused chains | key mode | key variables |
+|---|---|---|---|---|
+| `testnet` (default) | 300 | 304, 466324 | single-key or dual-slot | `LIGHTER_SIGNER_*` / `LIGHTER_TESTNET_*` (any `LIGHTER_MAINNET_*` key var set → refuse) |
+| `mainnet` | 304 | 300, 466324 | dual-slot only (single-key refused) | `LIGHTER_MAINNET_TRADE_SK`, `LIGHTER_MAINNET_TRADE_KEY_INDEX`, `LIGHTER_MAINNET_DMS_SK`, `LIGHTER_MAINNET_DMS_KEY_INDEX` (any testnet key var set → refuse) |
+
+In mainnet both indexes must be in 4–156 or 158–254 and must differ, and the two key materials must differ too. `LIGHTER_SIGNER_ACCOUNT_INDEX` (or `LIGHTER_MAINNET_ACCOUNT_INDEX`) is required. Chain 466324 (Lighter on Robinhood Chain) is refused in every env.
+
+`GET /health` now includes `"env"`: `{"ok":true,"env":"mainnet","chainId":304,"singleKeyMode":false,"tradeKeyIndex":N,"dmsKeyIndex":M}`.
+The Python `LighterExecution` in mainnet mode will not sign or send any verb until this health payload matches its own key indexes.

@@ -131,7 +131,9 @@ def test_make_error_types_and_retryability() -> None:
 # ------------------------------------------------------------------ EnvironmentGuard
 def test_env_must_be_exactly_testnet() -> None:
     EnvironmentGuard("testnet")
-    for bad in ("mainnet", "TESTNET", "testnet ", "", None, "prod", "paper"):
+    assert EnvironmentGuard().env == "testnet"                       # Sprint 6B: default stays testnet
+    # Sprint 6B: "mainnet" is now an explicit, separately-tested mode (tests/test_mainnet_guard.py)
+    for bad in ("MAINNET", "mainnet ", "Mainnet", "TESTNET", "testnet ", "", None, "prod", "paper"):
         with pytest.raises(EnvironmentViolation):
             EnvironmentGuard(bad)                                     # type: ignore[arg-type]
 

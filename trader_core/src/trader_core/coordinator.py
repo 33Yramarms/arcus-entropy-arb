@@ -88,7 +88,7 @@ class CoordinatorConfig:
     max_hedge_failures: int = 2
     max_close_rounds: int = 3
     lighter_expiry_ahead_ms: int = 600_000
-    arcus_gtt_ahead_ms: int = ARCUS_MIN_GTT_AHEAD_MS + 86_400_000
+    arcus_gtt_ahead_ms: int = ARCUS_MIN_GTT_AHEAD_MS + 5 * 86_400_000
     close_mode: str = "dual_taker"   # "dual_taker" | "maker_first" (Arcus POST_ONLY, timeout -> taker + Lighter hedge)
 
     def __post_init__(self) -> None:

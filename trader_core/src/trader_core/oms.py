@@ -425,6 +425,7 @@ class OmsConfig:
     max_decision_age_ms: int = 1_000     # a RiskDecision older than this cannot authorise an order
     not_found_grace_ms: int = 5_000      # "not found" only counts once the request had time to arrive anywhere
     lighter_nonce_start: int = 0         # last used nonce at first start (live: nextNonce − 1)
+    lighter_coi_start: int = 0           # last used client_order_index at first start
 
 
 @dataclass(frozen=True)
@@ -458,7 +459,7 @@ class OrderManager:
         self.listeners: list[Callable[[OrderUpdate], None]] = []
         self.submit_calls = 0
         self.anomalies: list[str] = []
-        self.coi = MonotonicAllocator(CURSOR_LIGHTER_COI, 0, LIGHTER_MAX_CLIENT_ORDER_INDEX)
+        self.coi = MonotonicAllocator(CURSOR_LIGHTER_COI, self.config.lighter_coi_start, LIGHTER_MAX_CLIENT_ORDER_INDEX)
         self.nonce = NonceAllocator(self.config.lighter_nonce_start)
         if not _recovering:
             self._load(store.load(), fresh=True)
@@ -477,7 +478,7 @@ class OrderManager:
         self._orders = {o.client_order_id: o for o in st.orders}
         self.groups = {g.group_id: g for g in st.groups}
         self._fill_keys = {(f.venue.value, f.trade_id) for f in st.fills}
-        self.coi = MonotonicAllocator(CURSOR_LIGHTER_COI, st.cursors.get(CURSOR_LIGHTER_COI, 0),
+        self.coi = MonotonicAllocator(CURSOR_LIGHTER_COI, st.cursors.get(CURSOR_LIGHTER_COI, self.config.lighter_coi_start),
                                       LIGHTER_MAX_CLIENT_ORDER_INDEX)
         self.nonce = NonceAllocator(st.cursors.get(CURSOR_LIGHTER_NONCE, self.config.lighter_nonce_start))
         self.positions = PositionBook()

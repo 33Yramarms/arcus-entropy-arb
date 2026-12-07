@@ -427,7 +427,7 @@ class TestnetLiveSession:
         if lc.q_usd != self.lim.q_usd:
             lc = DecisionLoopConfig(**{**lc.__dict__, "q_usd": self.lim.q_usd})
         self.loop_cfg = lc
-        self.oms = OrderManager(store, clock, self.gateway, OmsConfig(not_found_grace_ms=NOT_FOUND_GRACE_MS))
+        self.oms = OrderManager(store, clock, self.gateway, OmsConfig(not_found_grace_ms=NOT_FOUND_GRACE_MS, lighter_coi_start=max(0, clock.now_ms())))
         self.co = PairCoordinator(self.oms, self.risk, registry, clock, agg.state,
                                   CoordinatorConfig(taker_limit_slippage_bps=self.lim.slippage_bps,
                                                     emergency_limit_slippage_bps=max(self.lim.slippage_bps,
@@ -614,8 +614,12 @@ class TestnetLiveSession:
 
     async def _maybe_reconcile(self, force: bool = False) -> None:
         now = self.clock.now_ms()
+        has_open = bool(self.oms.open_orders())
+        interval = min(self.lim.reconcile_ms, 250) if has_open else self.lim.reconcile_ms
+        if has_open and self.next_reconcile_ms > now + interval:
+            self.next_reconcile_ms = now + interval
         if force or now >= self.next_reconcile_ms:
-            self.next_reconcile_ms = now + self.lim.reconcile_ms
+            self.next_reconcile_ms = now + interval
             await self.reconcile()
 
     async def tick(self) -> None:
@@ -708,7 +712,7 @@ class TestnetLiveSession:
         if not dec.approved:
             return None, f"{v.value}: flatten refused by risk ({','.join(dec.reject_reasons)})"
         expiry = lighter_order_expiry(TimeInForce.IOC, now) if v is VenueId.LIGHTER \
-            else now + ARCUS_MIN_GTT_AHEAD_MS + 86_400_000
+            else now + ARCUS_MIN_GTT_AHEAD_MS + 5 * 86_400_000
         req = OrderRequest(intent_id=dec.intent_id, group_id="shutdown-flatten", role=LegRole.EMERGENCY, leg=rnd,
                            attempt=rnd, venue=v, canonical_symbol=self.symbol, native_symbol=lst.native_symbol,
                            side=side, qty=qty, price=price, order_type=OrderType.LIMIT, tif=TimeInForce.IOC,

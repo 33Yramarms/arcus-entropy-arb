@@ -458,7 +458,7 @@ class PairCoordinator:
             g.close_phase = "taker_fallback"
             self._close_round(g, state)
             return
-        px = book.best_bid if side is Side.SELL else book.best_ask
+        px = book.best_ask if side is Side.SELL else book.best_bid
         q = self._qty(VenueId.ARCUS, g.symbol, abs(pos))
         if q <= ZERO:
             g.dust = abs(pos)

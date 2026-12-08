@@ -399,7 +399,8 @@ class TestnetLiveSession:
                  evaluator: EvaluatorConfig | None = None, risk_limits: RiskLimits | None = None,
                  loop_cfg: DecisionLoopConfig | None = None,
                  peg_fn: Callable[[], StablecoinPegState | None] | None = None,
-                 risk: RiskEngine | None = None, maker_timeout_ms: int | None = None, close_mode: str = "dual_taker") -> None:
+                 risk: RiskEngine | None = None, maker_timeout_ms: int | None = None, close_mode: str = "dual_taker",
+                 hedge_max_slippage_bps: Decimal | None = None) -> None:
         if mode not in ("shadow", "live"):
             raise LiveConfigError("mode must be 'shadow' or 'live'")
         self.clock, self.registry, self.agg, self.mode, self.symbol = clock, registry, agg, mode, symbol.upper()
@@ -435,7 +436,9 @@ class TestnetLiveSession:
                                                     close_mode=close_mode,
                                                     # Sprint 6C: optional (None = the CoordinatorConfig default)
                                                     **({} if maker_timeout_ms is None
-                                                       else {"maker_timeout_ms": maker_timeout_ms})),
+                                                       else {"maker_timeout_ms": maker_timeout_ms}),
+                                                    **({} if hedge_max_slippage_bps is None
+                                                       else {"hedge_max_slippage_bps": hedge_max_slippage_bps})),
                                   peg_fn=peg_fn)
         self.metrics = ReplayMetrics(source=f"testnet websockets ({mode})", mode=mode, policy=lc.policy)
         self.loop = CappedDecisionLoop(clock, registry, agg, ev_cfg=evaluator or EvaluatorConfig(), risk=self.risk,
@@ -444,6 +447,7 @@ class TestnetLiveSession:
         self.start_ms = clock.now_ms()
         self.deadline_ms = self.start_ms + self.lim.duration_ms
         self.next_reconcile_ms = self.start_ms
+        self._had_open_orders = False
         self.halted: str | None = None
         self.stop_reason: str | None = None
         self.notes: list[str] = []
@@ -615,8 +619,12 @@ class TestnetLiveSession:
     async def _maybe_reconcile(self, force: bool = False) -> None:
         now = self.clock.now_ms()
         has_open = bool(self.oms.open_orders())
-        interval = min(self.lim.reconcile_ms, 250) if has_open else self.lim.reconcile_ms
-        if has_open and self.next_reconcile_ms > now + interval:
+        opened_now = has_open and not self._had_open_orders
+        self._had_open_orders = has_open
+        interval = min(self.lim.reconcile_ms, self.lim.step_ms) if has_open else self.lim.reconcile_ms
+        if opened_now:
+            self.next_reconcile_ms = now
+        elif has_open and self.next_reconcile_ms > now + interval:
             self.next_reconcile_ms = now + interval
         if force or now >= self.next_reconcile_ms:
             self.next_reconcile_ms = now + interval

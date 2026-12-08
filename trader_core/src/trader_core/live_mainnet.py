@@ -106,6 +106,7 @@ class MainnetLiveLimits:
     step_ms: int = 250
     maker_timeout_ms: int = 10_000
     close_mode: str = "dual_taker"
+    hedge_slippage_bps: Decimal | None = None
 
     def __post_init__(self) -> None:
         q = _dec("q_usd", self.q_usd)
@@ -121,6 +122,11 @@ class MainnetLiveLimits:
         if s < ZERO or s > Decimal(500):
             raise LiveConfigError("slippage_bps must be in [0, 500]")
         object.__setattr__(self, "slippage_bps", s)
+        if self.hedge_slippage_bps is not None:
+            hs = _dec("hedge_slippage_bps", self.hedge_slippage_bps)
+            if hs < ZERO or hs > Decimal(500):
+                raise LiveConfigError("hedge_slippage_bps must be in [0, 500]")
+            object.__setattr__(self, "hedge_slippage_bps", hs)
 
     def session_limits(self) -> SessionLimits:
         return SessionLimits(q_usd=self.q_usd, max_cycles=self.max_cycles, duration_ms=self.duration_s * 1000,
@@ -256,7 +262,8 @@ def build_live_session(clock: Clock, registry: InstrumentRegistry, agg: MultiVen
         dms.risk = risk
     s = TestnetLiveSession(clock, registry, agg, store, mode="live", symbol=symbol, limits=limits.session_limits(),
                            adapters=adapters, fill_sources=fill_sources, dms=dms, evaluator=evaluator,
-                           loop_cfg=loop_cfg, risk=risk, maker_timeout_ms=limits.maker_timeout_ms, close_mode=limits.close_mode)
+                           loop_cfg=loop_cfg, risk=risk, maker_timeout_ms=limits.maker_timeout_ms, close_mode=limits.close_mode,
+                           hedge_max_slippage_bps=limits.hedge_slippage_bps)
     if not isinstance(s.gateway, LiveGateway):
         raise EnvironmentViolation("mainnet live session must use the LiveGateway")
     s.metrics.source = "mainnet websockets (live)"

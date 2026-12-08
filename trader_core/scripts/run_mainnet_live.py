@@ -101,8 +101,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def validate(args: argparse.Namespace) -> tuple[MainnetLiveLimits, RiskLimits, tuple]:
     """Every refusal happens here, before any socket, credential or adapter."""
     check_live_flags(live=bool(args.live), i_understand=bool(args.i_understand_mainnet_live))
-    if args.symbol.upper() not in ("BTC", "ETH", "SOL"):
-        raise LiveConfigError("only BTC, ETH, SOL are supported on the mainnet live runner")
+    if args.symbol.upper() not in ("BTC", "ETH", "SOL", "NVDA", "SNDK", "CRCL", "MU"):
+        raise LiveConfigError("only BTC, ETH, SOL, NVDA, SNDK, CRCL, MU are supported on the mainnet live runner")
     try:
         modes = parse_modes(args.modes)
     except ValueError as exc:
@@ -227,7 +227,7 @@ async def run(args: argparse.Namespace, lim: MainnetLiveLimits, rl: RiskLimits, 
     store = open_store(out, clock.now_ms())
     session = build_live_session(clock, registry, agg, store, guard=guard, adapters=adapters, dms=dms,
                                  fill_sources=fill_sources(adapters, registry, sym), limits=lim, risk=risk,
-                                 evaluator=mainnet_evaluator(modes), loop_cfg=loop_cfg, preflight_result=pf, symbol=sym)
+                                 evaluator=mainnet_evaluator(modes, use_registry_fees=True), loop_cfg=loop_cfg, preflight_result=pf, symbol=sym)
     urls = ws_urls(guard)
     feed_events: Counter = Counter()
     if transport_factory is None:

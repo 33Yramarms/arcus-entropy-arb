@@ -81,8 +81,12 @@ MAINNET_FEE_SOURCE = ("user-provided (t48u): Arcus maker 1.5 bps, Lighter taker 
                       "effectiveMakerFeePpm=150; Lighter raw taker_fee semantics TODO: VERIFY_FROM_DOCS")
 
 
-def mainnet_evaluator(execution_modes: tuple[ExecutionMode, ...]) -> EvaluatorConfig:
-    """green-poke-1 latency calibration + the user-provided mainnet maker / taker fee overrides."""
+def mainnet_evaluator(execution_modes: tuple[ExecutionMode, ...], *,
+                      use_registry_fees: bool = False) -> EvaluatorConfig:
+    """green-poke-1 latency calibration + mainnet fee overrides (or per-symbol registry fees)."""
+    if use_registry_fees:
+        return EvaluatorConfig(network_latency_ms=GREEN_POKE_1_NETWORK_MS, latency_bps_per_ms=Decimal("0.0025"),
+                               execution_modes=tuple(execution_modes))
     return EvaluatorConfig(network_latency_ms=GREEN_POKE_1_NETWORK_MS, latency_bps_per_ms=Decimal("0.0025"),
                            execution_modes=tuple(execution_modes), maker_fee_bps=MAINNET_USER_MAKER_FEE_BPS,
                            taker_fee_bps=MAINNET_USER_TAKER_FEE_BPS)

@@ -295,6 +295,38 @@ class PairCoordinator:
     def confirmed_position(self, g: _Group, venue: VenueId) -> Decimal:
         return sum((Decimal(o.request.side.sign) * o.filled_qty for o in self._orders(g) if o.venue is venue), ZERO)
 
+    def unrealized_close_bps(self, group_id: str, state: AggregatorState) -> Decimal | None:
+        """Estimated round-trip net bps if closed now (Arcus maker touch when maker_first, else taker VWAP)."""
+        g = self.groups.get(group_id)
+        if g is None or g.status is not GroupStatus.OPEN:
+            return None
+        orders = self._orders(g)
+        entry_cf = sum((-Decimal(o.request.side.sign) * f.qty * f.price for o in orders for f in o.fills), ZERO)
+        entry_fees = sum((f.fee_usd for o in orders for f in o.fills), ZERO)
+        leg_notional = sum((f.qty * f.price for o in orders for f in o.fills), ZERO) / TWO
+        if leg_notional <= ZERO:
+            return None
+        close_cf = ZERO
+        for v in (g.buy_venue, g.sell_venue):
+            pos = self.confirmed_position(g, v)
+            if pos == ZERO:
+                continue
+            book = state.book(v, g.symbol)
+            if book is None:
+                return None
+            side = Side.SELL if pos > ZERO else Side.BUY
+            if self._close_uses_maker_first(g) and v is VenueId.ARCUS:
+                px = book.best_ask if side is Side.SELL else book.best_bid
+                if px is None:
+                    return None
+            else:
+                walk = vwap_for_base(book.bids if side is Side.SELL else book.asks, abs(pos))
+                if walk is None:
+                    return None
+                px = walk.vwap
+            close_cf += -Decimal(side.sign) * abs(pos) * px
+        return (entry_cf + close_cf - entry_fees) / leg_notional * BPS
+
     def hedge_accounting(self, g: _Group) -> tuple[Decimal, Decimal]:
         """(confirmed primary filled, already hedged incl. in-flight) for MAKER_TAKER groups."""
         prim = sum((o.filled_qty for o in self._orders(g) if o.request.role is LegRole.PRIMARY), ZERO)

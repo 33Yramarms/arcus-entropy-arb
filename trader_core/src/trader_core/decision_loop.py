@@ -33,6 +33,7 @@ class DecisionLoopConfig:
     basis_min_samples: int = 10
     pairs: tuple[Pair, ...] | None = None     # None = every pair of the registry
     close_mode: str = "dual_taker"            # forwarded to CoordinatorConfig when the caller does not pass one
+    take_profit_bps: Decimal | None = None    # early close when live unrealized close bps >= threshold
 
     def __post_init__(self) -> None:
         if self.policy not in ("low-wear", "arbitrage"):
@@ -127,10 +128,15 @@ class DecisionLoop:
         self.m.decisions += 1
         self.events.append(DecisionEvent(now, "evaluate"))
         for gid, t0 in list(self.opened_at.items()):
-            if now - t0 >= self.cfg.hold_ms and self.co.groups[gid].status is GroupStatus.OPEN:
+            if self.co.groups[gid].status is not GroupStatus.OPEN:
+                continue
+            tp = self.cfg.take_profit_bps
+            mtm = None if tp is None else self.co.unrealized_close_bps(gid, self.agg.state())
+            if (mtm is not None and mtm >= tp) or (now - t0 >= self.cfg.hold_ms):
                 self.co.close(gid)
                 self.opened_at.pop(gid)
-                self.events.append(DecisionEvent(now, "close", group_id=gid))
+                self.events.append(DecisionEvent(now, "close", group_id=gid,
+                                                 net_bps=None if mtm is None else str(mtm)))
         cand = self.pick_candidate(now)
         if cand is None:
             return

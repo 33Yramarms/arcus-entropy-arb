@@ -91,6 +91,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--policy", default="low-wear", help="low-wear | arbitrage")
     ap.add_argument("--min-net-bps", default="0", help="arbitrage policy threshold (risk-adjusted net bps)")
     ap.add_argument("--hold-s", type=int, default=20)
+    ap.add_argument("--take-profit-bps", default=None,
+                    help="early close OPEN group when live mark-to-market close bps >= threshold")
     ap.add_argument("--every-s", type=int, default=30)
     ap.add_argument("--warmup-s", type=int, default=5)
     ap.add_argument("--decide-ms", type=int, default=1_000)
@@ -231,6 +233,7 @@ async def run(args: argparse.Namespace, lim: MainnetLiveLimits, rl: RiskLimits, 
                                {v: VenueRuntimeConfig(max_staleness_ms=args.max_staleness_ms) for v in (A, L)})
     loop_cfg = DecisionLoopConfig(policy=args.policy, min_net_bps=Decimal(str(args.min_net_bps)),
                                   q_usd=lim.q_usd, hold_ms=args.hold_s * 1000,
+                                  take_profit_bps=None if args.take_profit_bps is None else Decimal(str(args.take_profit_bps)),
                                   every_ms=args.every_s * 1000, decide_ms=args.decide_ms,
                                   warmup_ms=args.warmup_s * 1000, pairs=(PAIR_ARCUS_LIGHTER,))
     store = open_store(out, clock.now_ms())

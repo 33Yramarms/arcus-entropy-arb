@@ -128,6 +128,7 @@ class _Group:
     close_phase: str = ""          # maker_first: "" | "maker" | "taker_fallback"
     close_deadline_ms: int = 0
     close_hedge_ref: Decimal = ZERO
+    close_soft: bool = False
     notes: list[str] = field(default_factory=list)
     dust: Decimal = ZERO
 
@@ -452,11 +453,12 @@ class PairCoordinator:
         return placed
 
     # ------------------------------------------------------------------ closing
-    def close(self, group_id: str) -> bool:
+    def close(self, group_id: str, *, soft: bool = False) -> bool:
         g = self.groups[group_id]
         if g.status is not GroupStatus.OPEN:
             return False
-        self._set(g, GroupStatus.CLOSING, "close requested")
+        g.close_soft = soft
+        self._set(g, GroupStatus.CLOSING, "soft close requested" if soft else "close requested")
         self._close_round(g, self.state_fn())
         return True
 
@@ -758,6 +760,12 @@ class PairCoordinator:
         pa, pb = self.confirmed_position(g, g.buy_venue), self.confirmed_position(g, g.sell_venue)
         if pa == ZERO and pb == ZERO:
             self._set(g, GroupStatus.CLOSED, "flat")
+            return
+        # soft take-profit close canceled with 0 close fills -> revert to OPEN instead of taker fallback
+        if g.close_soft and not any(o.filled_qty > ZERO for o in self._orders(g) if o.request.role is LegRole.CLOSE):
+            g.close_soft = False
+            g.close_rounds = max(0, g.close_rounds - 1)
+            self._set(g, GroupStatus.OPEN, "soft close canceled without fill")
             return
         # maker timed out or was canceled with remainder — taker the rest (and the matching other-venue size)
         if g.close_rounds >= self.config.max_close_rounds:

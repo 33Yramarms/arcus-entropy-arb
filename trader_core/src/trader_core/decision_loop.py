@@ -128,13 +128,18 @@ class DecisionLoop:
         self.m.decisions += 1
         self.events.append(DecisionEvent(now, "evaluate"))
         for gid, t0 in list(self.opened_at.items()):
-            if self.co.groups[gid].status is not GroupStatus.OPEN:
+            g = self.co.groups[gid]
+            if g.status is not GroupStatus.OPEN:
+                if g.status not in ACTIVE:
+                    self.opened_at.pop(gid, None)
                 continue
             tp = self.cfg.take_profit_bps
             mtm = None if tp is None else self.co.unrealized_close_bps(gid, self.agg.state())
-            if (mtm is not None and mtm >= tp) or (now - t0 >= self.cfg.hold_ms):
-                self.co.close(gid)
-                self.opened_at.pop(gid)
+            hard_due = now - t0 >= self.cfg.hold_ms
+            if hard_due or (mtm is not None and mtm >= tp):
+                self.co.close(gid, soft=not hard_due)
+                if hard_due:
+                    self.opened_at.pop(gid, None)
                 self.events.append(DecisionEvent(now, "close", group_id=gid,
                                                  net_bps=None if mtm is None else str(mtm)))
         cand = self.pick_candidate(now)

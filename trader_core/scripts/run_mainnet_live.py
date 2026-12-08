@@ -242,9 +242,36 @@ async def run(args: argparse.Namespace, lim: MainnetLiveLimits, rl: RiskLimits, 
                                  evaluator=mainnet_evaluator(modes, use_registry_fees=True), loop_cfg=loop_cfg, preflight_result=pf, symbol=sym)
     urls = ws_urls(guard)
     feed_events: Counter = Counter()
+    wake = asyncio.Event()
+    arcus_ad = adapters.get(A)
+    arcus_market = aa.native_symbol
+    extra_subs = (
+        {
+            A: [
+                {"type": "subscribe", "channel": "userFills", "id": arcus_ad.address,
+                 "accountIndex": arcus_ad.account_index, "market": arcus_market, "snapshot": False},
+                {"type": "subscribe", "channel": "orders", "id": arcus_ad.address,
+                 "accountIndex": arcus_ad.account_index, "market": arcus_market, "snapshot": False},
+            ]
+        }
+        if arcus_ad is not None and hasattr(arcus_ad, "address")
+        else {}
+    )
+
+    def _on_ws_frame(v: VenueId, _ts_ms: int, _raw: str, msg: Any) -> None:
+        if v is A and arcus_ad is not None and isinstance(msg, dict) and msg.get("channel") in ("orders", "userFills"):
+            evs = arcus_ad.ingest_ws_frame(msg)
+            if evs:
+                for ev in evs:
+                    session.gateway.push(ev)
+                feed_events.update([f"arcus.private_{msg.get('channel')}"])
+                wake.set()
+
     if transport_factory is None:
         from trader_core.live_transport import LiveTransport      # network module, imported only when running
         transport = LiveTransport(agg, clock, urls=urls, venues=(A, L),
+                                  frame_tap=_on_ws_frame,
+                                  extra_subscribes=extra_subs,
                                   event_tap=lambda v, kind, _d: feed_events.update([f"{v.value}.{kind}"]))
     else:
         transport = transport_factory(agg, clock, urls)
@@ -257,7 +284,15 @@ async def run(args: argparse.Namespace, lim: MainnetLiveLimits, rl: RiskLimits, 
         pass
 
     async def sleep(ms: int) -> None:
-        await asyncio.sleep(ms / 1000)
+        if wake.is_set():
+            wake.clear()
+            return
+        try:
+            await asyncio.wait_for(wake.wait(), timeout=ms / 1000)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            wake.clear()
 
     ttask = asyncio.create_task(transport.run(tstop))
     try:

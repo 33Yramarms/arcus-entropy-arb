@@ -441,42 +441,62 @@ def _arcus_order_state(cid: str, row: Mapping[str, Any]) -> VenueOrderState:
 
 def _parse_arcus_ws(frame: Mapping[str, Any]) -> list[ExchangeEvent]:
     evs: list[ExchangeEvent] = []
+    if frame.get("type") in ("subscribed", "unsubscribed", "degraded", "error"):
+        return evs
     channel = frame.get("channel") or frame.get("type")
     data = frame.get("data") or frame.get("contents") or frame
-    rows = data if isinstance(data, list) else [data]
+    if isinstance(data, Mapping):
+        if data.get("isSnapshot") is True:
+            return evs
+        if isinstance(data.get("fills"), list):
+            rows = data["fills"]
+        else:
+            rows = [data]
+    elif isinstance(data, list):
+        rows = data
+    else:
+        rows = []
     for row in rows:
-        if not isinstance(row, dict):
+        if not isinstance(row, Mapping):
             continue
         cid = row.get("clientId")
         if not cid:
             continue
-        ts = row.get("updatedAt") or row.get("time") or 0
+        ts = row.get("updatedAt") or row.get("createdAt") or row.get("time") or 0
         try:
-            ts_ms = int(ts) // 1000 if int(ts) > 10**15 else (int(ts) // 1000 if int(ts) > 10**12 else int(ts))
+            ts_int = int(ts)
+            ts_ms = ts_int // 1000 if ts_int > 10**12 else ts_int
         except (TypeError, ValueError):
             ts_ms = 0
         status = str(row.get("status", "")).upper()
-        if "fill" in str(channel).lower() or "filledSize" in row or "fillQty" in row:
-            qty = row.get("fillQty") or row.get("filledSize") or row.get("quantity")
+        if "fill" in str(channel).lower() or "filledSize" in row or "fillQty" in row or (
+            "size" in row and "tradeId" in row
+        ):
+            qty = row.get("size") or row.get("fillQty") or row.get("filledSize") or row.get("quantity")
             px = row.get("price") or row.get("fillPrice")
             fee = row.get("fee") or "0"
-            # fill field names beyond clientId/status are accepted only when present; schema may vary
             if qty is not None and px is not None:
                 try:
+                    role = str(row.get("role") or row.get("liquidity") or "").lower()
+                    liq = "maker" if role == "maker" or row.get("isMaker") else "taker"
                     fill = FillReport(VenueId.ARCUS, str(row.get("tradeId") or row.get("id") or cid),
                                       str(cid), Decimal(str(qty)), Decimal(str(px)), Decimal(str(fee)),
-                                      "maker" if row.get("liquidity") == "maker" or row.get("isMaker") else "taker",
-                                      ts_ms)
+                                      liq, ts_ms)
                     evs.append(ExchangeEvent(EventKind.FILL, VenueId.ARCUS, str(cid), ts_ms, fill=fill,
                                              exchange_order_id=row.get("orderId")))
                     continue
                 except Exception:  # noqa: BLE001 — skip unverified / unparsable fill shapes
                     pass
-        kind = {"FILLED": EventKind.FILL, "CANCELED": EventKind.CANCELED, "CANCELLED": EventKind.CANCELED,
-                "REJECTED": EventKind.REJECT, "EXPIRED": EventKind.EXPIRED, "OPEN": EventKind.ACK}.get(status)
+        rej = str(row.get("rejectionReason", "")).upper()
+        if status == "REJECTED" and rej == "EXPIRED":
+            kind = EventKind.EXPIRED
+        else:
+            kind = {"FILLED": EventKind.FILL, "CANCELED": EventKind.CANCELED, "CANCELLED": EventKind.CANCELED,
+                    "MARGIN_CANCELED": EventKind.CANCELED, "REJECTED": EventKind.REJECT,
+                    "EXPIRED": EventKind.EXPIRED, "OPEN": EventKind.ACK}.get(status)
         if kind is not None:
             evs.append(ExchangeEvent(kind, VenueId.ARCUS, str(cid), ts_ms, exchange_order_id=row.get("orderId"),
-                                     reason=status))
+                                     reason=rej or status))
     return evs
 
 

@@ -147,7 +147,8 @@ class VenueSession:
 
     def __init__(self, venue: VenueId, aggregator: MultiVenueAggregator, clock: Clock, *, url: str | None = None,
                  store: Any = None, frame_tap: FrameTap | None = None, event_tap: EventTap | None = None,
-                 backoff: Backoff | None = None, reconcile: "RestReconcile | None" = None) -> None:
+                 backoff: Backoff | None = None, reconcile: "RestReconcile | None" = None,
+                 extra_subscribes: tuple[dict[str, Any], ...] = ()) -> None:
         if venue not in aggregator.adapters:
             raise ValueError(f"aggregator has no adapter for {venue.name}")
         self.venue, self.agg, self.clock = venue, aggregator, clock
@@ -157,6 +158,7 @@ class VenueSession:
         self.backoff = backoff or Backoff()
         self.stats = SessionStats()
         self.reconcile = reconcile
+        self.extra_subscribes = tuple(extra_subscribes)
 
     # ------------------------------------------------------------------ helpers
     def _event(self, kind: str, detail: str, level: str = "INFO") -> None:
@@ -214,6 +216,8 @@ class VenueSession:
             self.backoff.connected(now)
             self.stats.connects += 1
             for msg in self.agg.on_connected(self.venue):
+                await self._send(ws, msg)
+            for msg in self.extra_subscribes:
                 await self._send(ws, msg)
             self._event("connected", self.url)
             last_ping = last_rx = last_tick = now
@@ -386,12 +390,14 @@ class LiveTransport:
                  frame_tap: FrameTap | None = None, event_tap: EventTap | None = None,
                  urls: dict[VenueId, str] | None = None, venues: tuple[VenueId, ...] | None = None,
                  backoff_factory: Callable[[], Backoff] | None = None,
-                 reconcile: dict[VenueId, RestReconcile] | None = None) -> None:
+                 reconcile: dict[VenueId, RestReconcile] | None = None,
+                 extra_subscribes: dict[VenueId, list[dict[str, Any]]] | None = None) -> None:
         chosen = venues if venues is not None else tuple(aggregator.adapters)
         self.sessions = {v: VenueSession(v, aggregator, clock, url=(urls or {}).get(v), store=store,
                                          frame_tap=frame_tap, event_tap=event_tap,
                                          backoff=backoff_factory() if backoff_factory else None,
-                                         reconcile=(reconcile or {}).get(v)) for v in chosen}
+                                         reconcile=(reconcile or {}).get(v),
+                                         extra_subscribes=tuple((extra_subscribes or {}).get(v, ()))) for v in chosen}
 
     async def run(self, stop: asyncio.Event) -> None:
         tasks = [asyncio.create_task(s.run(stop), name=f"live.{v.value}") for v, s in self.sessions.items()]

@@ -301,9 +301,9 @@ class PairCoordinator:
         if g is None or g.status is not GroupStatus.OPEN:
             return None
         orders = self._orders(g)
-        entry_cf = sum((-Decimal(o.request.side.sign) * f.qty * f.price for o in orders for f in o.fills), ZERO)
-        entry_fees = sum((f.fee_usd for o in orders for f in o.fills), ZERO)
-        leg_notional = sum((f.qty * f.price for o in orders for f in o.fills), ZERO) / TWO
+        entry_cf = sum((-Decimal(o.request.side.sign) * o.filled_notional for o in orders), ZERO)
+        entry_fees = sum((o.fees_usd for o in orders), ZERO)
+        leg_notional = sum((o.filled_notional for o in orders), ZERO) / TWO
         if leg_notional <= ZERO:
             return None
         close_cf = ZERO

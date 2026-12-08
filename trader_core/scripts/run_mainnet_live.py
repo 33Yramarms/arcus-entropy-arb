@@ -101,8 +101,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def validate(args: argparse.Namespace) -> tuple[MainnetLiveLimits, RiskLimits, tuple]:
     """Every refusal happens here, before any socket, credential or adapter."""
     check_live_flags(live=bool(args.live), i_understand=bool(args.i_understand_mainnet_live))
-    if args.symbol.upper() != "BTC":
-        raise LiveConfigError("only BTC is supported on the mainnet live runner")
+    if args.symbol.upper() not in ("BTC", "ETH", "SOL"):
+        raise LiveConfigError("only BTC, ETH, SOL are supported on the mainnet live runner")
     try:
         modes = parse_modes(args.modes)
     except ValueError as exc:

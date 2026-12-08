@@ -41,7 +41,7 @@ def _boom(*_a: Any, **_k: Any) -> Any:
     LIVE + ["--max-cycles", "0"],
     LIVE + ["--duration-s", "601"],
     LIVE + ["--modes", "maker"],
-    LIVE + ["--symbol", "ETH"],
+    LIVE + ["--symbol", "UNKNOWN"],
     LIVE + ["--slippage-bps", "501"],
     LIVE + ["--max-mid-diff-bps", "0"],
 ])

@@ -323,17 +323,28 @@ class CappedDecisionLoop(DecisionLoop):
     Same selection rules as :meth:`DecisionLoop.pick_candidate` (low-wear cadence / arbitrage threshold), filtered to
     ``symbol`` so the shutdown flatten (which reads that symbol's venue positions) covers everything we can open."""
 
-    def __init__(self, *args: Any, max_opens: int, symbol: str, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, max_opens: int, symbol: str, max_attempts: int | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.max_opens = max_opens
+        self.max_attempts = max_attempts
         self.symbol = symbol.upper()
 
     @property
     def opens(self) -> int:
         return sum(1 for e in self.events if e.action == "open")
 
+    @property
+    def non_aborted_cycles(self) -> int:
+        return sum(1 for g in self.co.groups.values() if g.status is not GroupStatus.ABORTED)
+
+    @property
+    def cap_reached(self) -> bool:
+        if self.max_attempts is None:
+            return self.opens >= self.max_opens
+        return self.non_aborted_cycles >= self.max_opens or self.opens >= self.max_attempts
+
     def pick_candidate(self, now: int) -> Opportunity | None:
-        if self.opens >= self.max_opens or self.risk.kill_switch.engaged:
+        if self.cap_reached or self.risk.kill_switch.engaged:
             return None
         st = self.agg.state()
         res = evaluate_all(st, self.registry, [self.cfg.q_usd], self.basis.snapshot(now), self.ev_cfg)
@@ -401,7 +412,8 @@ class TestnetLiveSession:
                  peg_fn: Callable[[], StablecoinPegState | None] | None = None,
                  risk: RiskEngine | None = None, maker_timeout_ms: int | None = None, close_mode: str = "dual_taker",
                  hedge_max_slippage_bps: Decimal | None = None,
-                 maker_cancel_drift_bps: Decimal | None = None) -> None:
+                 maker_cancel_drift_bps: Decimal | None = None,
+                 max_attempts: int | None = None) -> None:
         if mode not in ("shadow", "live"):
             raise LiveConfigError("mode must be 'shadow' or 'live'")
         self.clock, self.registry, self.agg, self.mode, self.symbol = clock, registry, agg, mode, symbol.upper()
@@ -446,7 +458,7 @@ class TestnetLiveSession:
         self.metrics = ReplayMetrics(source=f"testnet websockets ({mode})", mode=mode, policy=lc.policy)
         self.loop = CappedDecisionLoop(clock, registry, agg, ev_cfg=evaluator or EvaluatorConfig(), risk=self.risk,
                                        oms=self.oms, co=self.co, cfg=lc, metrics=self.metrics,
-                                       max_opens=self.lim.max_cycles, symbol=self.symbol)
+                                       max_opens=self.lim.max_cycles, symbol=self.symbol, max_attempts=max_attempts)
         self.start_ms = clock.now_ms()
         self.deadline_ms = self.start_ms + self.lim.duration_ms
         self.next_reconcile_ms = self.start_ms
@@ -483,7 +495,7 @@ class TestnetLiveSession:
             return "signal"
         if self.clock.now_ms() >= self.deadline_ms:
             return "timeout"
-        if self.loop.opens >= self.lim.max_cycles and self.all_groups_done():
+        if self.loop.cap_reached and self.all_groups_done():
             return "max_cycles"
         return None
 

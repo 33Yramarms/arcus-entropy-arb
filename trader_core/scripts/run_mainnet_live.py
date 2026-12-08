@@ -78,6 +78,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--modes", default=MODES_DEFAULT, help="dual_taker | maker_a_taker_b | all")
     ap.add_argument("--q-usd", default=str(Q_USD_DEFAULT), help="per-leg notional, hard max 30")
     ap.add_argument("--max-cycles", type=int, default=MAX_CYCLES_DEFAULT, help="hard max 3")
+    ap.add_argument("--max-attempts", type=int, default=None,
+                    help="max open attempts incl. ABORTED cancels (1..30); max-cycles then counts non-ABORTED only")
     ap.add_argument("--duration-s", type=int, default=DURATION_S_DEFAULT, help="hard max 600")
     ap.add_argument("--slippage-bps", default="50")
     ap.add_argument("--hedge-slippage-bps", default=None,
@@ -118,7 +120,8 @@ def validate(args: argparse.Namespace) -> tuple[MainnetLiveLimits, RiskLimits, t
                             slippage_bps=args.slippage_bps, reconcile_ms=args.reconcile_ms, step_ms=args.step_ms,
                             maker_timeout_ms=args.maker_timeout_s * 1000, close_mode=args.close_mode,
                             hedge_slippage_bps=args.hedge_slippage_bps,
-                            maker_cancel_drift_bps=args.maker_cancel_drift_bps)
+                            maker_cancel_drift_bps=args.maker_cancel_drift_bps,
+                            max_attempts=args.max_attempts)
     try:
         rl = RiskLimits(max_staleness_ms=args.max_staleness_ms,
                         max_cross_venue_mid_diff_bps=Decimal(str(args.max_mid_diff_bps)))

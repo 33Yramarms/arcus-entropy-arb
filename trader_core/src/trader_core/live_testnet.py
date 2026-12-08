@@ -676,14 +676,19 @@ class TestnetLiveSession:
         elif self.dms is not None:
             await self.dms_tick()
         reason = self.should_stop(stop.is_set())
-        while reason is None:
-            await self.tick()
-            reason = self.should_stop(stop.is_set())
-            if reason is None:
-                await sleep(self.lim.step_ms)
-        self.stop_reason = reason
-        await self.shutdown(sleep)
-        return reason
+        try:
+            while reason is None:
+                await self.tick()
+                reason = self.should_stop(stop.is_set())
+                if reason is None:
+                    await sleep(self.lim.step_ms)
+        except Exception as exc:
+            self.halt(f"unhandled {type(exc).__name__}: {exc}")
+            reason = f"exception:{type(exc).__name__}"
+        finally:
+            self.stop_reason = reason or "exception"
+            await self.shutdown(sleep)
+        return self.stop_reason
 
     # ------------------------------------------------------------------ shutdown
     async def _wait_terminal(self, sleep: Callable[[int], Awaitable[None]], ids: Sequence[str] | None,

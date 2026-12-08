@@ -400,7 +400,8 @@ class TestnetLiveSession:
                  loop_cfg: DecisionLoopConfig | None = None,
                  peg_fn: Callable[[], StablecoinPegState | None] | None = None,
                  risk: RiskEngine | None = None, maker_timeout_ms: int | None = None, close_mode: str = "dual_taker",
-                 hedge_max_slippage_bps: Decimal | None = None) -> None:
+                 hedge_max_slippage_bps: Decimal | None = None,
+                 maker_cancel_drift_bps: Decimal | None = None) -> None:
         if mode not in ("shadow", "live"):
             raise LiveConfigError("mode must be 'shadow' or 'live'")
         self.clock, self.registry, self.agg, self.mode, self.symbol = clock, registry, agg, mode, symbol.upper()
@@ -438,7 +439,9 @@ class TestnetLiveSession:
                                                     **({} if maker_timeout_ms is None
                                                        else {"maker_timeout_ms": maker_timeout_ms}),
                                                     **({} if hedge_max_slippage_bps is None
-                                                       else {"hedge_max_slippage_bps": hedge_max_slippage_bps})),
+                                                       else {"hedge_max_slippage_bps": hedge_max_slippage_bps}),
+                                                    **({} if maker_cancel_drift_bps is None
+                                                       else {"maker_cancel_drift_bps": maker_cancel_drift_bps})),
                                   peg_fn=peg_fn)
         self.metrics = ReplayMetrics(source=f"testnet websockets ({mode})", mode=mode, policy=lc.policy)
         self.loop = CappedDecisionLoop(clock, registry, agg, ev_cfg=evaluator or EvaluatorConfig(), risk=self.risk,

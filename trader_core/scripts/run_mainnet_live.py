@@ -82,6 +82,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--slippage-bps", default="50")
     ap.add_argument("--hedge-slippage-bps", default=None,
                     help="max hedge slippage bps vs ref (default CoordinatorConfig 10)")
+    ap.add_argument("--maker-cancel-drift-bps", default=None,
+                    help="cancel resting maker if hedge leg drifts adversely beyond bps")
     ap.add_argument("--maker-timeout-s", type=int, default=10)
     ap.add_argument("--close-mode", default="dual_taker", help="dual_taker | maker_first")
     ap.add_argument("--policy", default="low-wear", help="low-wear | arbitrage")
@@ -115,7 +117,8 @@ def validate(args: argparse.Namespace) -> tuple[MainnetLiveLimits, RiskLimits, t
     lim = MainnetLiveLimits(q_usd=args.q_usd, max_cycles=args.max_cycles, duration_s=args.duration_s,
                             slippage_bps=args.slippage_bps, reconcile_ms=args.reconcile_ms, step_ms=args.step_ms,
                             maker_timeout_ms=args.maker_timeout_s * 1000, close_mode=args.close_mode,
-                            hedge_slippage_bps=args.hedge_slippage_bps)
+                            hedge_slippage_bps=args.hedge_slippage_bps,
+                            maker_cancel_drift_bps=args.maker_cancel_drift_bps)
     try:
         rl = RiskLimits(max_staleness_ms=args.max_staleness_ms,
                         max_cross_venue_mid_diff_bps=Decimal(str(args.max_mid_diff_bps)))

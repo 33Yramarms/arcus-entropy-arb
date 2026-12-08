@@ -83,6 +83,7 @@ class HedgeInvariantViolation(AssertionError):
 class CoordinatorConfig:
     taker_limit_slippage_bps: Decimal = Decimal(10)     # IOC worst price vs the touch at decision time
     hedge_max_slippage_bps: Decimal = Decimal(10)       # hedge VWAP vs the opportunity's hedge price
+    maker_cancel_drift_bps: Decimal | None = None       # cancel resting maker if hedge leg drifts adversely
     emergency_limit_slippage_bps: Decimal = Decimal(50)
     maker_timeout_ms: int = 10_000
     max_hedge_failures: int = 2
@@ -577,6 +578,20 @@ class PairCoordinator:
                     self.oms.request_cancel(p.client_order_id, "kill switch")
                 elif hedge_health is not VenueHealth.HEALTHY:
                     self.oms.request_cancel(p.client_order_id, f"hedge venue {hedge_health.value}")
+                elif self.config.maker_cancel_drift_bps is not None and g.hedge_ref > ZERO:
+                    hedge_side = Side.BUY if p.request.side is Side.SELL else Side.SELL
+                    book = state.book(g.hedge_venue, g.symbol)
+                    rem = p.remaining_qty if p.remaining_qty > ZERO else g.target_qty
+                    walk = None if book is None else vwap_for_base(
+                        book.bids if hedge_side is Side.SELL else book.asks, rem)
+                    drift = None if walk is None else (
+                        (g.hedge_ref - walk.vwap) / g.hedge_ref * BPS if hedge_side is Side.SELL
+                        else (walk.vwap - g.hedge_ref) / g.hedge_ref * BPS)
+                    if drift is None or drift > self.config.maker_cancel_drift_bps:
+                        why = (f"hedge drift {drift.quantize(Decimal('0.01'))} bps > "
+                               f"{self.config.maker_cancel_drift_bps} bps"
+                               if drift is not None else "hedge depth insufficient")
+                        self.oms.request_cancel(p.client_order_id, why)
         e = self.exposure(g)
         if e != ZERO:
             qty = self._qty(g.hedge_venue, g.symbol, abs(e))

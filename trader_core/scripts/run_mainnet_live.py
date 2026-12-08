@@ -82,6 +82,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--slippage-bps", default="50")
     ap.add_argument("--maker-timeout-s", type=int, default=10)
     ap.add_argument("--close-mode", default="dual_taker", help="dual_taker | maker_first")
+    ap.add_argument("--policy", default="low-wear", help="low-wear | arbitrage")
+    ap.add_argument("--min-net-bps", default="0", help="arbitrage policy threshold (risk-adjusted net bps)")
     ap.add_argument("--hold-s", type=int, default=20)
     ap.add_argument("--every-s", type=int, default=30)
     ap.add_argument("--warmup-s", type=int, default=5)
@@ -218,7 +220,8 @@ async def run(args: argparse.Namespace, lim: MainnetLiveLimits, rl: RiskLimits, 
     feeds = {A: ArcusAdapter([aa.native_symbol]), L: LighterAdapter({la.market_id: la.native_symbol})}
     agg = MultiVenueAggregator(clock, registry, feeds,
                                {v: VenueRuntimeConfig(max_staleness_ms=args.max_staleness_ms) for v in (A, L)})
-    loop_cfg = DecisionLoopConfig(policy="low-wear", q_usd=lim.q_usd, hold_ms=args.hold_s * 1000,
+    loop_cfg = DecisionLoopConfig(policy=args.policy, min_net_bps=Decimal(str(args.min_net_bps)),
+                                  q_usd=lim.q_usd, hold_ms=args.hold_s * 1000,
                                   every_ms=args.every_s * 1000, decide_ms=args.decide_ms,
                                   warmup_ms=args.warmup_s * 1000, pairs=(PAIR_ARCUS_LIGHTER,))
     store = open_store(out, clock.now_ms())

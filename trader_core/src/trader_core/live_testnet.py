@@ -636,7 +636,7 @@ class TestnetLiveSession:
         has_open = bool(self.oms.open_orders())
         opened_now = has_open and not self._had_open_orders
         self._had_open_orders = has_open
-        interval = min(self.lim.reconcile_ms, self.lim.step_ms) if has_open else self.lim.reconcile_ms
+        interval = min(self.lim.reconcile_ms, max(self.lim.step_ms, 300)) if has_open else self.lim.reconcile_ms
         if opened_now:
             self.next_reconcile_ms = now
         elif has_open and self.next_reconcile_ms > now + interval:

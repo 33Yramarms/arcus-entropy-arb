@@ -127,6 +127,7 @@ class _Group:
     close_rounds: int = 0
     close_phase: str = ""          # maker_first: "" | "maker" | "taker_fallback"
     close_deadline_ms: int = 0
+    close_hedge_ref: Decimal = ZERO
     notes: list[str] = field(default_factory=list)
     dust: Decimal = ZERO
 
@@ -474,6 +475,12 @@ class PairCoordinator:
             self._close_round(g, state)
             return
         g.attempts += 1
+        other = g.pair.other(VenueId.ARCUS)
+        obook = state.book(other, g.symbol)
+        hedge_side = Side.BUY if side is Side.SELL else Side.SELL
+        owalk = None if obook is None else vwap_for_base(
+            obook.bids if hedge_side is Side.SELL else obook.asks, q)
+        g.close_hedge_ref = ZERO if owalk is None else owalk.vwap
         o = self._place(g, role=LegRole.CLOSE, leg=len(self._orders(g)), venue=VenueId.ARCUS, side=side,
                         qty=q, price=px, tif=TimeInForce.POST_ONLY, decision=dec, reduce_only=True,
                         expected_px=px)
@@ -683,9 +690,24 @@ class PairCoordinator:
         now = self.clock.now_ms()
         makers = [o for o in orders if o.request.role is LegRole.CLOSE and o.venue is VenueId.ARCUS
                   and o.request.tif is TimeInForce.POST_ONLY and not o.terminal]
+        other_v = g.pair.other(VenueId.ARCUS)
         for o in makers:
             if now >= g.close_deadline_ms:
                 self.oms.request_cancel(o.client_order_id, "maker timeout")
+            elif self.config.maker_cancel_drift_bps is not None and g.close_hedge_ref > ZERO:
+                hedge_side = Side.BUY if o.request.side is Side.SELL else Side.SELL
+                obook = state.book(other_v, g.symbol)
+                rem = o.remaining_qty if o.remaining_qty > ZERO else o.request.qty
+                walk = None if obook is None else vwap_for_base(
+                    obook.bids if hedge_side is Side.SELL else obook.asks, rem)
+                drift = None if walk is None else (
+                    (g.close_hedge_ref - walk.vwap) / g.close_hedge_ref * BPS if hedge_side is Side.SELL
+                    else (walk.vwap - g.close_hedge_ref) / g.close_hedge_ref * BPS)
+                if drift is None or drift > self.config.maker_cancel_drift_bps:
+                    why = (f"close hedge drift {drift.quantize(Decimal('0.01'))} bps > "
+                           f"{self.config.maker_cancel_drift_bps} bps"
+                           if drift is not None else "close hedge depth insufficient")
+                    self.oms.request_cancel(o.client_order_id, why)
         # residual after confirmed fills: close the other venue (Lighter, or HL) by the same amount
         other = g.pair.other(VenueId.ARCUS)
         residual = self.confirmed_position(g, VenueId.ARCUS) + self.confirmed_position(g, other)

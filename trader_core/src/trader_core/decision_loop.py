@@ -34,6 +34,7 @@ class DecisionLoopConfig:
     pairs: tuple[Pair, ...] | None = None     # None = every pair of the registry
     close_mode: str = "dual_taker"            # forwarded to CoordinatorConfig when the caller does not pass one
     take_profit_bps: Decimal | None = None    # early close when live unrealized close bps >= threshold
+    open_confirm_ticks: int = 1               # consecutive qualifying ticks in same direction before opening
 
     def __post_init__(self) -> None:
         if self.policy not in ("low-wear", "arbitrage"):

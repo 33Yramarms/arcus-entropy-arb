@@ -108,6 +108,7 @@ class MainnetLiveLimits:
     close_mode: str = "dual_taker"
     hedge_slippage_bps: Decimal | None = None
     maker_cancel_drift_bps: Decimal | None = None
+    maker_min_keep_net_bps: Decimal | None = None
     max_attempts: int | None = None
 
     def __post_init__(self) -> None:
@@ -115,6 +116,11 @@ class MainnetLiveLimits:
         if q <= ZERO or q > Q_USD_MAX:
             raise LiveConfigError(f"q_usd must be in (0, {Q_USD_MAX}], got {q}")
         object.__setattr__(self, "q_usd", q)
+        if self.maker_min_keep_net_bps is not None:
+            k = _dec("maker_min_keep_net_bps", self.maker_min_keep_net_bps)
+            if k < Decimal(-50) or k > Decimal(100):
+                raise LiveConfigError(f"maker_min_keep_net_bps must be in [-50, 100], got {k}")
+            object.__setattr__(self, "maker_min_keep_net_bps", k)
         _int("max_cycles", self.max_cycles, MAX_CYCLES_MAX)
         _int("duration_s", self.duration_s, DURATION_S_MAX)
         _int("maker_timeout_ms", self.maker_timeout_ms, 120_000)
@@ -273,7 +279,7 @@ def build_live_session(clock: Clock, registry: InstrumentRegistry, agg: MultiVen
                            adapters=adapters, fill_sources=fill_sources, dms=dms, evaluator=evaluator,
                            loop_cfg=loop_cfg, risk=risk, maker_timeout_ms=limits.maker_timeout_ms, close_mode=limits.close_mode,
                            hedge_max_slippage_bps=limits.hedge_slippage_bps,
-                           maker_cancel_drift_bps=limits.maker_cancel_drift_bps,
+                           maker_cancel_drift_bps=limits.maker_cancel_drift_bps, maker_min_keep_net_bps=limits.maker_min_keep_net_bps,
                            max_attempts=limits.max_attempts)
     if not isinstance(s.gateway, LiveGateway):
         raise EnvironmentViolation("mainnet live session must use the LiveGateway")

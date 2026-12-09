@@ -328,6 +328,8 @@ class CappedDecisionLoop(DecisionLoop):
         self.max_opens = max_opens
         self.max_attempts = max_attempts
         self.symbol = symbol.upper()
+        self._confirm_key: tuple[Any, ...] | None = None
+        self._confirm_streak: int = 0
 
     @property
     def opens(self) -> int:
@@ -351,13 +353,34 @@ class CappedDecisionLoop(DecisionLoop):
         self.basis.observe(st, self.registry, self.cfg.q_usd)
         busy = {g.symbol for g in self.co.groups.values() if g.status in ACTIVE or g.status is GroupStatus.OPEN}
         if self.symbol in busy:
+            self._confirm_key = None
+            self._confirm_streak = 0
             return None
         if self.cfg.policy == "arbitrage":
+            chosen: Opportunity | None = None
             for o in res.arbitrage:
                 if o.canonical_symbol == self.symbol and o.status is OpportunityStatus.OK \
                         and self.pair_allowed(o.pair) and (o.risk_adjusted_net_bps or ZERO) > self.cfg.min_net_bps:
-                    return o
-            return None
+                    chosen = o
+                    break
+            if chosen is None:
+                self._confirm_key = None
+                self._confirm_streak = 0
+                return None
+            need = max(1, int(self.cfg.open_confirm_ticks))
+            if need <= 1:
+                return chosen
+            key = (chosen.canonical_symbol, chosen.buy_venue, chosen.sell_venue, chosen.execution_mode)
+            if key == self._confirm_key:
+                self._confirm_streak += 1
+            else:
+                self._confirm_key = key
+                self._confirm_streak = 1
+            if self._confirm_streak < need:
+                return None
+            self._confirm_key = None
+            self._confirm_streak = 0
+            return chosen
         if now - self.last_open_ms < self.cfg.every_ms:
             return None
         for o in res.low_wear_hedge:
@@ -413,6 +436,7 @@ class TestnetLiveSession:
                  risk: RiskEngine | None = None, maker_timeout_ms: int | None = None, close_mode: str = "dual_taker",
                  hedge_max_slippage_bps: Decimal | None = None,
                  maker_cancel_drift_bps: Decimal | None = None,
+                 maker_min_keep_net_bps: Decimal | None = None,
                  max_attempts: int | None = None) -> None:
         if mode not in ("shadow", "live"):
             raise LiveConfigError("mode must be 'shadow' or 'live'")
@@ -453,7 +477,9 @@ class TestnetLiveSession:
                                                     **({} if hedge_max_slippage_bps is None
                                                        else {"hedge_max_slippage_bps": hedge_max_slippage_bps}),
                                                     **({} if maker_cancel_drift_bps is None
-                                                       else {"maker_cancel_drift_bps": maker_cancel_drift_bps})),
+                                                       else {"maker_cancel_drift_bps": maker_cancel_drift_bps}),
+                                                    **({} if maker_min_keep_net_bps is None
+                                                       else {"maker_min_keep_net_bps": maker_min_keep_net_bps})),
                                   peg_fn=peg_fn)
         self.metrics = ReplayMetrics(source=f"testnet websockets ({mode})", mode=mode, policy=lc.policy)
         self.loop = CappedDecisionLoop(clock, registry, agg, ev_cfg=evaluator or EvaluatorConfig(), risk=self.risk,

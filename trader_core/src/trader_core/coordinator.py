@@ -57,6 +57,27 @@ from trader_core.registry import InstrumentRegistry
 from trader_core.risk import PortfolioState, RiskEngine, RoundTripResult, StablecoinPegState
 
 
+
+def _maker_cancel_reason(
+    drift: Decimal | None,
+    theoretical_net_bps: Decimal,
+    max_drift_bps: Decimal | None,
+    min_keep_net_bps: Decimal | None,
+) -> str | None:
+    if max_drift_bps is None and min_keep_net_bps is None:
+        return None
+    if drift is None:
+        return "hedge depth insufficient"
+    if max_drift_bps is not None and drift > max_drift_bps:
+        return f"hedge drift {drift.quantize(Decimal('0.01'))} bps > {max_drift_bps} bps"
+    if min_keep_net_bps is not None:
+        live_net = theoretical_net_bps - drift
+        if live_net < min_keep_net_bps:
+            return (f"live net {live_net.quantize(Decimal('0.01'))} bps < {min_keep_net_bps} bps "
+                    f"(drift {drift.quantize(Decimal('0.01'))} bps)")
+    return None
+
+
 class Flow(StrEnum):
     DUAL_IOC = "DUAL_IOC"
     MAKER_TAKER = "MAKER_TAKER"
@@ -84,6 +105,7 @@ class CoordinatorConfig:
     taker_limit_slippage_bps: Decimal = Decimal(10)     # IOC worst price vs the touch at decision time
     hedge_max_slippage_bps: Decimal = Decimal(10)       # hedge VWAP vs the opportunity's hedge price
     maker_cancel_drift_bps: Decimal | None = None       # cancel resting maker if hedge leg drifts adversely
+    maker_min_keep_net_bps: Decimal | None = None       # cancel resting maker if (theoretical_net - drift) < floor
     emergency_limit_slippage_bps: Decimal = Decimal(50)
     maker_timeout_ms: int = 10_000
     max_hedge_failures: int = 2
@@ -619,7 +641,8 @@ class PairCoordinator:
                     self.oms.request_cancel(p.client_order_id, "kill switch")
                 elif hedge_health is not VenueHealth.HEALTHY:
                     self.oms.request_cancel(p.client_order_id, f"hedge venue {hedge_health.value}")
-                elif self.config.maker_cancel_drift_bps is not None and g.hedge_ref > ZERO:
+                elif (self.config.maker_cancel_drift_bps is not None
+                      or self.config.maker_min_keep_net_bps is not None) and g.hedge_ref > ZERO:
                     hedge_side = Side.BUY if p.request.side is Side.SELL else Side.SELL
                     book = state.book(g.hedge_venue, g.symbol)
                     rem = p.remaining_qty if p.remaining_qty > ZERO else g.target_qty
@@ -628,10 +651,12 @@ class PairCoordinator:
                     drift = None if walk is None else (
                         (g.hedge_ref - walk.vwap) / g.hedge_ref * BPS if hedge_side is Side.SELL
                         else (walk.vwap - g.hedge_ref) / g.hedge_ref * BPS)
-                    if drift is None or drift > self.config.maker_cancel_drift_bps:
-                        why = (f"hedge drift {drift.quantize(Decimal('0.01'))} bps > "
-                               f"{self.config.maker_cancel_drift_bps} bps"
-                               if drift is not None else "hedge depth insufficient")
+                    why = _maker_cancel_reason(
+                        drift, g.theoretical_net_bps,
+                        self.config.maker_cancel_drift_bps,
+                        self.config.maker_min_keep_net_bps,
+                    )
+                    if why is not None:
                         self.oms.request_cancel(p.client_order_id, why)
         e = self.exposure(g)
         if e != ZERO:

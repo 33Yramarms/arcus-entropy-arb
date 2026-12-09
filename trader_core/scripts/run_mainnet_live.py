@@ -86,6 +86,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="max hedge slippage bps vs ref (default CoordinatorConfig 10)")
     ap.add_argument("--maker-cancel-drift-bps", default=None,
                     help="cancel resting maker if hedge leg drifts adversely beyond bps")
+    ap.add_argument("--maker-min-keep-net-bps", default=None,
+                    help="cancel resting maker if live net (theoretical_net - drift) drops below bps")
+    ap.add_argument("--open-confirm-ticks", type=int, default=1,
+                    help="consecutive qualifying arbitrage decision ticks in same direction before opening")
     ap.add_argument("--maker-timeout-s", type=int, default=10)
     ap.add_argument("--close-mode", default="dual_taker", help="dual_taker | maker_first")
     ap.add_argument("--policy", default="low-wear", help="low-wear | arbitrage")
@@ -116,13 +120,14 @@ def validate(args: argparse.Namespace) -> tuple[MainnetLiveLimits, RiskLimits, t
     except ValueError as exc:
         raise LiveConfigError(str(exc)) from exc
     for n in ("hold_s", "every_s", "warmup_s", "decide_ms", "reconcile_ms", "step_ms", "max_staleness_ms",
-              "maker_timeout_s"):
+              "maker_timeout_s", "open_confirm_ticks"):
         check_positive_int(f"--{n.replace('_', '-')}", getattr(args, n))
     lim = MainnetLiveLimits(q_usd=args.q_usd, max_cycles=args.max_cycles, duration_s=args.duration_s,
                             slippage_bps=args.slippage_bps, reconcile_ms=args.reconcile_ms, step_ms=args.step_ms,
                             maker_timeout_ms=args.maker_timeout_s * 1000, close_mode=args.close_mode,
                             hedge_slippage_bps=args.hedge_slippage_bps,
                             maker_cancel_drift_bps=args.maker_cancel_drift_bps,
+                            maker_min_keep_net_bps=args.maker_min_keep_net_bps,
                             max_attempts=args.max_attempts)
     try:
         rl = RiskLimits(max_staleness_ms=args.max_staleness_ms,
@@ -235,7 +240,8 @@ async def run(args: argparse.Namespace, lim: MainnetLiveLimits, rl: RiskLimits, 
                                   q_usd=lim.q_usd, hold_ms=args.hold_s * 1000,
                                   take_profit_bps=None if args.take_profit_bps is None else Decimal(str(args.take_profit_bps)),
                                   every_ms=args.every_s * 1000, decide_ms=args.decide_ms,
-                                  warmup_ms=args.warmup_s * 1000, pairs=(PAIR_ARCUS_LIGHTER,))
+                                  warmup_ms=args.warmup_s * 1000, pairs=(PAIR_ARCUS_LIGHTER,),
+                                  open_confirm_ticks=args.open_confirm_ticks)
     store = open_store(out, clock.now_ms())
     session = build_live_session(clock, registry, agg, store, guard=guard, adapters=adapters, dms=dms,
                                  fill_sources=fill_sources(adapters, registry, sym), limits=lim, risk=risk,

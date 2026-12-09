@@ -220,11 +220,14 @@ class ShadowGateway:
     def query(self, venue: VenueId, client_order_id: str) -> QueryResult:
         return QueryResult(found=None)
 
+    def has_events(self) -> bool:
+        return bool(self._events)
+
     def poll(self, now_ms: int) -> list[ExchangeEvent]:
         ev, self._events = self._events, []
         return ev
 
-    async def flush(self) -> None:
+    async def flush(self, timeout_ms: int | None = None, *, preempt_on_event: bool = False) -> None:
         return None
 
 
@@ -247,6 +250,8 @@ class LiveGateway:
     def __init__(self, clock: Clock, adapters: Mapping[VenueId, Any]) -> None:
         self.clock, self.adapters = clock, dict(adapters)
         self._pending: list[asyncio.Future[Any]] = []
+        self._inflight: set[asyncio.Future[Any]] = set()
+        self._event_signal: asyncio.Event | None = None
         self._events: list[ExchangeEvent] = []
         self._cache: dict[str, _Cached] = {}
         self._sent_ms: dict[str, int] = {}
@@ -285,13 +290,76 @@ class LiveGateway:
         except Exception as exc:  # noqa: BLE001
             self.errors.append(f"cancel {order.client_order_id}: {type(exc).__name__}: {redact(str(exc))[:200]}")
 
-    async def flush(self) -> None:
-        while self._pending:
-            tasks, self._pending = self._pending, []
-            await asyncio.gather(*tasks, return_exceptions=True)
+    def has_events(self) -> bool:
+        return bool(self._events)
+
+    def _reap_inflight(self) -> None:
+        done = [task for task in self._inflight if task.done()]
+        for task in done:
+            self._inflight.discard(task)
+            if not task.cancelled():
+                task.exception()
+
+    async def flush(self, timeout_ms: int | None = None, *, preempt_on_event: bool = False) -> None:
+        if timeout_ms is None and not preempt_on_event:
+            while self._pending or self._inflight:
+                batch = list(self._pending) + list(self._inflight)
+                self._pending.clear()
+                self._inflight.clear()
+                await asyncio.gather(*batch, return_exceptions=True)
+            return
+        fresh = self._pending
+        self._pending = []
+        self._inflight.update(fresh)
+        self._reap_inflight()
+        wait_set = {task for task in fresh if not task.done()}
+        if not wait_set:
+            if self._inflight:
+                await asyncio.sleep(0)
+                self._reap_inflight()
+            return
+        if preempt_on_event and self._events:
+            await asyncio.sleep(0)
+            self._reap_inflight()
+            return
+        timeout = None if timeout_ms is None else max(0, timeout_ms / 1000)
+        if not preempt_on_event:
+            await asyncio.wait(wait_set, timeout=timeout, return_when=asyncio.ALL_COMPLETED)
+            self._reap_inflight()
+            return
+        ev = asyncio.Event()
+        self._event_signal = ev
+        ev_task = asyncio.create_task(ev.wait())
+        deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
+        try:
+            remaining = set(wait_set)
+            while remaining and not ev.is_set():
+                rem_t = None if deadline is None else max(0, deadline - asyncio.get_running_loop().time())
+                if rem_t is not None and rem_t <= 0:
+                    break
+                done, _ = await asyncio.wait(
+                    remaining | {ev_task},
+                    timeout=rem_t,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    break
+                remaining -= done
+        finally:
+            if self._event_signal is ev:
+                self._event_signal = None
+            if not ev_task.done():
+                ev_task.cancel()
+                try:
+                    await ev_task
+                except asyncio.CancelledError:
+                    pass
+            self._reap_inflight()
 
     def push(self, ev: ExchangeEvent) -> None:
         self._events.append(ev)
+        if self._event_signal is not None:
+            self._event_signal.set()
 
     def remember(self, client_order_id: str, result: QueryResult, *, covered: bool) -> None:
         self._cache[client_order_id] = _Cached(self.clock.now_ms(), result, covered)
@@ -624,14 +692,17 @@ class TestnetLiveSession:
             first = self._gap_since.setdefault(coid, now)
             if now - first >= self.lim.terminal_poll_ms:
                 qty = venue_filled - known
-                fill = FillReport(o.venue, f"synth:{coid}:{venue_filled}", coid, qty, o.request.price, ZERO,
+                used_avg = vs.avg_fill_price is not None and vs.avg_fill_price > ZERO
+                synth_px = vs.avg_fill_price if used_avg else o.request.price
+                px_src = "venue avg_fill_price" if used_avg else "protective limit"
+                fill = FillReport(o.venue, f"synth:{coid}:{venue_filled}", coid, qty, synth_px, ZERO,
                                   "taker", now)
                 gw.push(ExchangeEvent(EventKind.FILL, o.venue, coid, now, fill=fill))
                 self._synth_orders.add(coid)
                 self.synthesized.append({"client_order_id": coid, "venue": o.venue.value, "qty": dstr(qty),
-                                         "price": dstr(o.request.price), "fee_usd": "0",
+                                         "price": dstr(synth_px), "fee_usd": "0",
                                          "why": f"venue filled {venue_filled} but fill feed covered {known} after "
-                                                f"{self.lim.terminal_poll_ms} ms; price = protective limit"})
+                                                f"{self.lim.terminal_poll_ms} ms; price = {px_src}"})
                 known += qty
         else:
             self._gap_since.pop(coid, None)
@@ -672,16 +743,22 @@ class TestnetLiveSession:
             await self.reconcile()
 
     async def tick(self) -> None:
-        """One engine iteration: DMS, pending venue calls, reconciliation, decision / coordinator step."""
+        """One engine iteration: fast-path queued WS events, DMS, reconciliation, decision / coordinator step."""
         self.ticks += 1
+        if self.gateway.has_events():
+            if self.halted:
+                self._oms_tick()
+            else:
+                self.loop.step()
+            await self.gateway.flush(timeout_ms=50, preempt_on_event=True)
         await self.dms_tick()
-        await self.gateway.flush()
+        await self.gateway.flush(timeout_ms=0)
         await self._maybe_reconcile()
         if self.halted:
             self._oms_tick()
         else:
             self.loop.step()
-        await self.gateway.flush()
+        await self.gateway.flush(timeout_ms=50, preempt_on_event=True)
 
     async def shutdown_tick(self) -> None:
         self.ticks += 1

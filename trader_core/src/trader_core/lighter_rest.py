@@ -207,6 +207,11 @@ def parse_order(row: Any, *, query_id: str | None = None) -> VenueOrderState:
         else:
             cid = str(doc.get("order_id") or "")
     oid = doc.get("order_id")
+    avg_px: Decimal | None = None
+    if filled > ZERO and doc.get("filled_quote_amount") not in (None, ""):
+        quote = _dec(doc["filled_quote_amount"], "filled_quote_amount", default=ZERO)
+        if quote > ZERO:
+            avg_px = quote / filled
     return VenueOrderState(
         client_order_id=cid,
         status=status,
@@ -214,6 +219,7 @@ def parse_order(row: Any, *, query_id: str | None = None) -> VenueOrderState:
         fills=(),
         exchange_order_id=None if oid in (None, "") else str(oid),
         reason=str(doc.get("status") or ""),
+        avg_fill_price=avg_px,
     )
 
 

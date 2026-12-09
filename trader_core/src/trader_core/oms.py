@@ -275,6 +275,7 @@ class VenueOrderState:
     fills: tuple[FillReport, ...]
     exchange_order_id: str | None = None
     reason: str = ""
+    avg_fill_price: Decimal | None = None
 
 
 @dataclass(frozen=True)

@@ -469,9 +469,7 @@ def _parse_arcus_ws(frame: Mapping[str, Any]) -> list[ExchangeEvent]:
         except (TypeError, ValueError):
             ts_ms = 0
         status = str(row.get("status", "")).upper()
-        if "fill" in str(channel).lower() or "filledSize" in row or "fillQty" in row or (
-            "size" in row and "tradeId" in row
-        ):
+        if ("fill" in str(channel).lower() or "tradeId" in row) and str(channel).lower() != "orders":
             qty = row.get("size") or row.get("fillQty") or row.get("filledSize") or row.get("quantity")
             px = row.get("price") or row.get("fillPrice")
             fee = row.get("fee") or "0"
@@ -491,7 +489,7 @@ def _parse_arcus_ws(frame: Mapping[str, Any]) -> list[ExchangeEvent]:
         if status == "REJECTED" and rej == "EXPIRED":
             kind = EventKind.EXPIRED
         else:
-            kind = {"FILLED": EventKind.FILL, "CANCELED": EventKind.CANCELED, "CANCELLED": EventKind.CANCELED,
+            kind = {"CANCELED": EventKind.CANCELED, "CANCELLED": EventKind.CANCELED,
                     "MARGIN_CANCELED": EventKind.CANCELED, "REJECTED": EventKind.REJECT,
                     "EXPIRED": EventKind.EXPIRED, "OPEN": EventKind.ACK}.get(status)
         if kind is not None:

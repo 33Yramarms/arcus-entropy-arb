@@ -421,14 +421,14 @@ class SpecBodies:
     lighter_order_book_details: Any
 
 
-async def _get_json(session: aiohttp.ClientSession, url: str) -> Any:
-    async with session.get(url, timeout=aiohttp.ClientTimeout(total=REST_TIMEOUT_S)) as r:
+async def _get_json(session: aiohttp.ClientSession, url: str, timeout_s: int = REST_TIMEOUT_S) -> Any:
+    async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout_s)) as r:
         r.raise_for_status()
         return loads(await r.read())
 
 
-async def _hl_info(session: aiohttp.ClientSession, body: dict[str, Any]) -> Any:
-    async with session.post(HL_INFO, json=body, timeout=aiohttp.ClientTimeout(total=REST_TIMEOUT_S)) as r:
+async def _hl_info(session: aiohttp.ClientSession, body: dict[str, Any], timeout_s: int = REST_TIMEOUT_S) -> Any:
+    async with session.post(HL_INFO, json=body, timeout=aiohttp.ClientTimeout(total=timeout_s)) as r:
         r.raise_for_status()
         return loads(await r.read())
 
@@ -453,6 +453,74 @@ async def fetch_spec_bodies(clock: Clock, hl_dexes: tuple[str, ...] = ("", "io")
     return SpecBodies(clock.now_ms(), arcus, dict(zip(hl_dexes, metas)), spot, lighter)
 
 
-__all__ = ["ARCUS_WS", "HL_WS", "KRAKEN_REST", "LIGHTER_WS", "Backoff", "LiveTransport", "PegPoller", "ReconnectRequested",
-           "RestReconcile", "SessionStats", "SpecBodies", "VenueSession", "fetch_spec_bodies", "hl_l2book_fetcher",
+# Entropy is the Hyperliquid HIP-3 perp dex ``io`` (perpDexs fullName EntropyIO). Same dex ``fetch_spec_bodies`` requests.
+ENTROPY_DEX = "io"
+UNIVERSE_TIMEOUT_S = 60
+_UNIVERSE_INFO_TYPES = frozenset({"metaAndAssetCtxs", "spotMeta", "perpDexs"})
+
+
+@dataclass(frozen=True)
+class IsolatedBody:
+    """One public read. ``error`` is set when that call failed; the other calls are unaffected."""
+    source_url: str
+    body: Any | None
+    error: str | None
+
+
+@dataclass(frozen=True)
+class MarketUniverseBodies:
+    """Phase 12: Arcus /v1/markets, Entropy dex io meta, spotMeta, perpDexs, Lighter orderBookDetails."""
+    fetched_ms: int
+    arcus: IsolatedBody
+    entropy_meta: IsolatedBody
+    entropy_spot_meta: IsolatedBody
+    entropy_perp_dexs: IsolatedBody
+    lighter: IsolatedBody
+
+
+def _info_source(body: dict[str, Any]) -> str:
+    return f"POST {HL_INFO} {json.dumps(body, separators=(',', ':'))}"
+
+
+def _error_text(exc: Exception) -> str:
+    text = " ".join(f"{type(exc).__name__}: {exc}".split())
+    return text if len(text) <= 500 else text[:500] + "..."
+
+
+async def _isolated(source_url: str, call: Callable[[], Awaitable[Any]]) -> IsolatedBody:
+    try:
+        return IsolatedBody(source_url, await call(), None)
+    except Exception as exc:
+        return IsolatedBody(source_url, None, _error_text(exc))
+
+
+async def fetch_market_universe_bodies(clock: Clock) -> MarketUniverseBodies:
+    """Concurrent unauthenticated reads of the three public market lists.
+
+    Arcus ``GET /v1/markets``, Lighter ``GET /orderBookDetails`` (no filter, so perps and spot), and
+    Hyperliquid ``info`` for Entropy dex ``io`` (``metaAndAssetCtxs``), ``spotMeta`` (collateral token
+    name) and ``perpDexs`` (dex full name). A failed call is recorded on that body and does not cancel
+    the others. No credentials and no order entry.
+    """
+    arcus_url = f"{ARCUS_REST}/v1/markets"
+    lighter_url = f"{LIGHTER_REST}/orderBookDetails"
+    meta_body = {"type": "metaAndAssetCtxs", "dex": ENTROPY_DEX}
+    spot_body = {"type": "spotMeta"}
+    dex_body = {"type": "perpDexs"}
+    for body in (meta_body, spot_body, dex_body):
+        if body["type"] not in _UNIVERSE_INFO_TYPES:
+            raise ValueError("refusing info type")
+    async with aiohttp.ClientSession() as session:
+        arcus, lighter, meta, spot, dexs = await asyncio.gather(
+            _isolated(arcus_url, lambda: _get_json(session, arcus_url, UNIVERSE_TIMEOUT_S)),
+            _isolated(lighter_url, lambda: _get_json(session, lighter_url, UNIVERSE_TIMEOUT_S)),
+            _isolated(_info_source(meta_body), lambda: _hl_info(session, meta_body, UNIVERSE_TIMEOUT_S)),
+            _isolated(_info_source(spot_body), lambda: _hl_info(session, spot_body, UNIVERSE_TIMEOUT_S)),
+            _isolated(_info_source(dex_body), lambda: _hl_info(session, dex_body, UNIVERSE_TIMEOUT_S)))
+    return MarketUniverseBodies(clock.now_ms(), arcus, meta, spot, dexs, lighter)
+
+
+__all__ = ["ARCUS_WS", "ENTROPY_DEX", "HL_WS", "KRAKEN_REST", "LIGHTER_WS", "Backoff", "IsolatedBody", "LiveTransport",
+           "MarketUniverseBodies", "PegPoller", "ReconnectRequested", "RestReconcile", "SessionStats", "SpecBodies",
+           "VenueSession", "fetch_market_universe_bodies", "fetch_spec_bodies", "hl_l2book_fetcher",
            "kraken_ticker_fetcher", "sleep_ms"]

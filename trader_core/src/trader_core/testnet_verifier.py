@@ -15,7 +15,8 @@ from typing import Callable, Mapping, Protocol
 from trader_core.clock import Clock
 from trader_core.dec import ZERO
 from trader_core.exec_base import (
-    ARCUS_TESTNET, HYPERLIQUID_TESTNET, LIGHTER_RH_TESTNET, EnvironmentGuard, EnvironmentViolation,
+    ARCUS_TESTNET, HYPERLIQUID_TESTNET, LIGHTER_CLASSIC_TESTNET, LIGHTER_RH_TESTNET,
+    EnvironmentGuard, EnvironmentViolation,
     is_mainnet_host, normalise_host,
 )
 from trader_core.models import VenueId
@@ -244,7 +245,10 @@ def _verify_one(
         notes.append("Entropy order transport uses the documented Hyperliquid testnet profile; "
                      "this repo defines no separate Entropy host")
     if venue == "lighter":
-        notes.append(f"default profile {_PROFILES['lighter'].name}")
+        if url.rstrip("/") == LIGHTER_CLASSIC_TESTNET.rest_url.rstrip("/"):
+            notes.append(f"profile {LIGHTER_CLASSIC_TESTNET.name}")
+        else:
+            notes.append(f"default profile {_PROFILES['lighter'].name}")
     missing = missing_credentials(venue, environ, execute=execute)
     creds = not missing
     if missing:

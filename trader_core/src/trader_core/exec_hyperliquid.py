@@ -197,25 +197,20 @@ class HyperliquidExecution:
         if self.dry_run:
             return QueryResult(found=None)
         data = await self._post("/info", {"type": "orderStatus", "user": self.account, "oid": client_order_id})
-        # official orderStatus body shape varies; we only map documented status strings when present
-        found = None
-        if isinstance(data, dict) and data.get("status") not in (None, "unknown", "error"):
-            od = data.get("order", data)
-            if isinstance(od, dict):
-                st = str(od.get("status") or data.get("status") or "")
-                mapped = {"open": OrderStatus.ACKED, "filled": OrderStatus.FILLED, "canceled": OrderStatus.CANCELED,
-                          "cancelled": OrderStatus.CANCELED, "rejected": OrderStatus.REJECTED,
-                          "triggered": OrderStatus.ACKED}.get(st.lower(), OrderStatus.ACKED)
-                filled = Decimal(str(od["sz"])) - Decimal(str(od["sz"]))  # placeholder overwritten below
-                try:
-                    orig = Decimal(str(od["origSz"])) if "origSz" in od else None
-                    rest = Decimal(str(od["sz"])) if "sz" in od else ZERO
-                    filled = (orig - rest) if orig is not None else ZERO
-                except Exception:  # noqa: BLE001
-                    filled = ZERO
-                found = VenueOrderState(client_order_id, mapped, filled, (),
-                                        exchange_order_id=str(od.get("oid") or ""))
-        return QueryResult(found=found)
+        parsed = _parse_hl_order_status(data)
+        if parsed is None:
+            return QueryResult(found=None)
+        status, order = parsed
+        mapped = _HL_STATUS.get(status.lower(), OrderStatus.ACKED)
+        filled = ZERO
+        try:
+            orig = Decimal(str(order["origSz"])) if "origSz" in order else None
+            rest = Decimal(str(order["sz"])) if "sz" in order else ZERO
+            filled = (orig - rest) if orig is not None else ZERO
+        except Exception:  # noqa: BLE001
+            filled = ZERO
+        return QueryResult(found=VenueOrderState(
+            client_order_id, mapped, filled, (), exchange_order_id=str(order.get("oid") or "")))
 
     async def poll_events(self, now_ms: int) -> list[ExchangeEvent]:
         ev, self._events = self._events, []
@@ -337,4 +332,64 @@ def fetch_all_mids(guard: EnvironmentGuard, rest_url: str = TESTNET_REST, *, tim
     return out
 
 
-__all__ = ["TESTNET_REST", "TESTNET_WS", "HyperliquidExecution", "action_hash", "fetch_all_mids", "sign_l1_action"]
+_HL_STATUS = {
+    "open": OrderStatus.ACKED,
+    "filled": OrderStatus.FILLED,
+    "canceled": OrderStatus.CANCELED,
+    "cancelled": OrderStatus.CANCELED,
+    "margincanceled": OrderStatus.CANCELED,
+    "rejected": OrderStatus.REJECTED,
+    "triggered": OrderStatus.ACKED,
+}
+
+
+def _parse_hl_order_status(data: Any) -> tuple[str, Mapping[str, Any]] | None:
+    """Map official ``orderStatus``. ``unknownOid`` is absent. Sizes live under ``order.order``."""
+    if not isinstance(data, dict):
+        return None
+    top = str(data.get("status") or "").lower()
+    if top in ("", "unknown", "unknownoid", "error") or top.startswith("unknown"):
+        return None
+    wrapper = data.get("order")
+    if not isinstance(wrapper, dict):
+        return None
+    inner = wrapper.get("order")
+    order = inner if isinstance(inner, dict) else wrapper
+    status = str(wrapper.get("status") or top)
+    if not status or status.lower().startswith("unknown"):
+        return None
+    return status, order
+
+
+def fetch_perp_meta(guard: EnvironmentGuard, rest_url: str = TESTNET_REST, *,
+                    timeout_s: int = 10) -> tuple[dict[str, int], dict[str, int]]:
+    """Unauthenticated POST ``{"type": "meta"}`` on the guarded testnet ``/info`` host.
+
+    Returns ``(asset_index, sz_decimals)`` from ``universe`` list order. Nothing is hardcoded.
+    """
+    from urllib.request import Request, urlopen
+    guard.check_endpoint(VenueId.HYPERLIQUID, rest_url)
+    target = rest_url.rstrip("/") + "/info"
+    payload = json.dumps({"type": "meta"}).encode("utf-8")
+    req = Request(target, data=payload, method="POST",
+                  headers={"User-Agent": "trader-core-testnet-smoke", "Content-Type": "application/json"})
+    with urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 — host already EnvironmentGuard-checked
+        raw = resp.read()
+    data = dec_loads(raw) if raw else {}
+    meta = data.get("universe") if isinstance(data, dict) else None
+    if not isinstance(meta, list):
+        raise BusinessRejectError(VenueId.HYPERLIQUID, "meta did not return universe")
+    index: dict[str, int] = {}
+    decimals: dict[str, int] = {}
+    for i, row in enumerate(meta):
+        if not isinstance(row, dict) or "name" not in row:
+            continue
+        name = str(row["name"])
+        index[name] = i
+        if "szDecimals" in row:
+            decimals[name] = int(row["szDecimals"])
+    return index, decimals
+
+
+__all__ = ["TESTNET_REST", "TESTNET_WS", "HyperliquidExecution", "action_hash", "fetch_all_mids",
+           "fetch_perp_meta", "sign_l1_action"]

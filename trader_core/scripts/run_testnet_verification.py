@@ -14,10 +14,11 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 from decimal import Decimal
 from pathlib import Path
-from typing import Mapping
+from typing import Any, Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -26,7 +27,8 @@ from trader_core.clock import SystemClock  # noqa: E402
 from trader_core.dec import ZERO  # noqa: E402
 from trader_core.exec_arcus import fetch_markets  # noqa: E402
 from trader_core.exec_base import VenueId  # noqa: E402
-from trader_core.exec_hyperliquid import fetch_all_mids  # noqa: E402
+from trader_core.exec_hyperliquid import fetch_all_mids, fetch_perp_meta  # noqa: E402
+from trader_core.oms import OrderStatus  # noqa: E402
 from trader_core.exec_lighter import fetch_public_json  # noqa: E402
 from trader_core.models import VenueId as ModelVenueId  # noqa: E402
 from trader_core.testnet_verifier import (  # noqa: E402
@@ -81,46 +83,81 @@ def public_probe(venue: str, url: str, guard: MainnetUrlGuard) -> str:
     raise KeyError(venue)
 
 
+_SEEN = frozenset({
+    OrderStatus.ACKED, OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED, OrderStatus.CANCELED,
+    OrderStatus.REJECTED, OrderStatus.EXPIRED,
+})
+_DONE = frozenset({OrderStatus.CANCELED, OrderStatus.REJECTED, OrderStatus.EXPIRED, OrderStatus.FILLED})
+_POLL_TRIES = 20
+
+
 class _FarClient:
-    """One event loop, one far post-only order: place, query, cancel."""
+    """One event loop, one far post-only order: place, poll, cancel, poll until flat."""
 
     def __init__(self, adapter: object, order: object) -> None:
         self._adapter = adapter
         self._order = order
         self._loop = asyncio.new_event_loop()
         self._closed = False
+        self._queries = 0
+        self._terminal = False
+        self._placed = False
 
     def place(self) -> dict[str, object]:
         try:
             self._loop.run_until_complete(self._adapter.submit_order(self._order))  # type: ignore[attr-defined]
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "status": "rejected", "filled_qty": "0", "error": type(exc).__name__}
+            return {"ok": False, "status": "rejected", "filled_qty": "0", "error": _safe_error(exc)}
+        note = _exchange_note(getattr(self._adapter, "_phase19_exchange", None))
+        if note:
+            return {"ok": False, "status": "rejected", "filled_qty": "0", "error": note}
+        self._placed = True
         request = self._order.request  # type: ignore[attr-defined]
         return {"ok": True, "status": "submitted", "filled_qty": "0",
                 "price": format(request.price, "f"), "qty": format(request.qty, "f")}
 
     def query(self) -> dict[str, object]:
+        self._queries += 1
+        statuses = _SEEN if self._queries == 1 else _DONE
         try:
-            found = self._loop.run_until_complete(
-                self._adapter.query_order(self._order.client_order_id))  # type: ignore[attr-defined]
+            state = self._loop.run_until_complete(self._wait(statuses))
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "status": "error", "filled_qty": "0", "error": type(exc).__name__}
-        state = found.found
+            return {"ok": False, "status": "error", "filled_qty": "0", "error": _safe_error(exc)}
         if state is None:
             return {"ok": True, "status": "not_found", "filled_qty": "0"}
+        if state.status in _DONE:
+            self._terminal = True
         return {"ok": True, "status": state.status.value, "filled_qty": format(state.filled_qty, "f")}
+
+    async def _wait(self, statuses: frozenset[OrderStatus]) -> object:
+        last = None
+        for _ in range(_POLL_TRIES):
+            found = await self._adapter.query_order(self._order.client_order_id)  # type: ignore[attr-defined]
+            last = found.found
+            if last is not None and last.status in statuses:
+                return last
+            await asyncio.sleep(1)
+        return last
 
     def cancel(self) -> dict[str, object]:
         try:
             self._loop.run_until_complete(self._adapter.cancel_order(self._order))  # type: ignore[attr-defined]
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "status": "cancel_failed", "filled_qty": "0", "error": type(exc).__name__}
+            return {"ok": False, "status": "cancel_failed", "filled_qty": "0", "error": _safe_error(exc)}
+        note = _exchange_note(getattr(self._adapter, "_phase19_exchange", None))
+        if note:
+            return {"ok": False, "status": "cancel_failed", "filled_qty": "0", "error": note}
         return {"ok": True, "status": "cancel_sent", "filled_qty": "0"}
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        try:
+            if self._placed and not self._terminal:
+                self._loop.run_until_complete(self._adapter.cancel_order(self._order))  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            pass
         try:
             closer = getattr(self._adapter, "aclose", None)
             if closer is not None:
@@ -133,7 +170,67 @@ def _venue_id(venue: str) -> VenueId:
     return {"arcus": VenueId.ARCUS, "entropy": VenueId.HYPERLIQUID, "lighter": VenueId.LIGHTER}[venue]
 
 
-def make_execute_client(venue: str, guard: MainnetUrlGuard, environ: Mapping[str, str], clock: SystemClock) -> _FarClient:
+def _safe_error(exc: BaseException) -> str:
+    text = re.sub(r"0x[0-9a-fA-F]{8,}", "0x…", str(exc))
+    text = re.sub(r"\b[0-9a-fA-F]{32,}\b", "…", text)
+    return f"{type(exc).__name__}: {text[:180]}"
+
+
+def _exchange_note(data: Any) -> str:
+    """Venue reject text from an order ack. Empty when the ack has no error."""
+    if not isinstance(data, dict):
+        return ""
+    status = str(data.get("status") or "")
+    if status.lower() not in ("", "ok"):
+        return status[:180]
+    response = data.get("response")
+    payload = response.get("data") if isinstance(response, dict) else None
+    statuses = payload.get("statuses") if isinstance(payload, dict) else None
+    if not isinstance(statuses, list):
+        return ""
+    for item in statuses:
+        if isinstance(item, dict) and item.get("error"):
+            return str(item["error"])[:180]
+    return ""
+
+
+def _watch_exchange(adapter: object) -> None:
+    orig = adapter._post  # type: ignore[attr-defined]
+
+    async def watching(path: str, body: Mapping[str, Any]) -> Any:
+        data = await orig(path, body)
+        response = data.get("response") if isinstance(data, dict) else None
+        payload = response.get("data") if isinstance(response, dict) else None
+        if isinstance(payload, dict) and "statuses" in payload:
+            setattr(adapter, "_phase19_exchange", data)
+        return data
+
+    adapter._post = watching  # type: ignore[attr-defined]
+
+
+def lighter_profile_for_account(guard: MainnetUrlGuard, environ: Mapping[str, str]) -> object:
+    """Use the documented testnet host that actually holds this account index."""
+    from trader_core.exec_base import LIGHTER_CLASSIC_TESTNET, LIGHTER_RH_TESTNET
+
+    idx = str(environ.get("LIGHTER_TESTNET_ACCOUNT_INDEX") or "").strip()
+    if not idx:
+        return LIGHTER_RH_TESTNET
+    inner = guard.environment_guard
+    for profile in (LIGHTER_RH_TESTNET, LIGHTER_CLASSIC_TESTNET):
+        url = profile.rest_url.rstrip("/") + f"/api/v1/account?by=index&value={idx}"
+        guard.check_endpoint(ModelVenueId.LIGHTER, url)
+        try:
+            body = fetch_public_json(url, guard=inner)
+        except Exception:  # noqa: BLE001
+            continue
+        accounts = body.get("accounts") if isinstance(body, dict) else None
+        if isinstance(accounts, list) and accounts:
+            return profile
+    return LIGHTER_RH_TESTNET
+
+
+def make_execute_client(venue: str, guard: MainnetUrlGuard, environ: Mapping[str, str], clock: SystemClock, *,
+                        lighter_rest: str | None = None, lighter_ws: str | None = None) -> _FarClient:
     """Build one far post-only client from the existing testnet adapters. Not used in read-only mode."""
     import run_testnet_smoke as smoke
     from trader_core.dead_man_switch import lighter_dms_config
@@ -155,8 +252,10 @@ def make_execute_client(venue: str, guard: MainnetUrlGuard, environ: Mapping[str
     inner = guard.environment_guard
     venue_id = _venue_id(venue)
     doc = load_config(ROOT / "config" / "instruments.json")
+    lighter_rest = lighter_rest or LIGHTER_REST
+    lighter_ws = lighter_ws or LIGHTER_WS
     if venue == "lighter":
-        details_url = LIGHTER_REST.rstrip("/") + "/api/v1/orderBookDetails"
+        details_url = lighter_rest.rstrip("/") + "/api/v1/orderBookDetails"
         guard.check_endpoint(ModelVenueId.LIGHTER, details_url)
         details = fetch_public_json(details_url, guard=inner)
         doc = smoke.overlay_lighter_specs(doc, details, [SYMBOL])
@@ -181,14 +280,17 @@ def make_execute_client(venue: str, guard: MainnetUrlGuard, environ: Mapping[str
         if live is not None:
             min_base = smoke.extra_min_base(live)
     elif venue == "entropy":
-        asset = smoke.parse_asset_index(environ.get("HL_TESTNET_ASSET_INDEX") or "")
+        listed, sz_decimals = fetch_perp_meta(inner, HL_REST)
+        override = smoke.parse_asset_index(environ.get("HL_TESTNET_ASSET_INDEX") or "")
+        asset = {**listed, **override}
         if native not in asset:
-            raise RuntimeError(f"HL_TESTNET_ASSET_INDEX has no entry for {native}")
+            raise RuntimeError(f"testnet meta has no asset index for {native}")
         adapter = HyperliquidExecution(
             inner, clock, secret_hex=environ["HL_TESTNET_AGENT_SK"],
             account_address=environ["HL_TESTNET_ACCOUNT_ADDRESS"], asset_index=asset,
-            sz_decimals={native: smoke.lot_decimals(listing.lot_size)},
+            sz_decimals={native: sz_decimals.get(native, smoke.lot_decimals(listing.lot_size))},
             rest_url=HL_REST, ws_url=HL_WS, dry_run=False)
+        _watch_exchange(adapter)
         mids = fetch_all_mids(inner, HL_REST)
         if native not in mids:
             raise RuntimeError(f"testnet allMids has no mid for {native}")
@@ -200,16 +302,16 @@ def make_execute_client(venue: str, guard: MainnetUrlGuard, environ: Mapping[str
         dms_idx = int(dms_raw) if dms_raw else trade_idx
         cfg = lighter_dms_config(dms_key_slot=dms_idx, order_key_slot=trade_idx)
         signer_url = str(environ.get("LIGHTER_SIGNER_URL") or "").strip()
-        guard.check_endpoint(ModelVenueId.LIGHTER, LIGHTER_REST)
+        guard.check_endpoint(ModelVenueId.LIGHTER, lighter_rest)
         adapter = LighterExecution(
             inner, clock, registry, signer=LocalHttpLighterSigner(signer_url),
             account_index=int(environ.get("LIGHTER_TESTNET_ACCOUNT_INDEX") or "0"),
             api_key_index=cfg.order_key_slot or 0, dms_key_index=cfg.dms_key_slot or 1,
-            rest_url=LIGHTER_REST, ws_url=LIGHTER_WS, chain_id=TESTNET_CHAIN_ID, dry_run=False)
+            rest_url=lighter_rest, ws_url=lighter_ws, chain_id=TESTNET_CHAIN_ID, dry_run=False)
         spec = market_spec_for_symbol(parse_order_book_details(details), SYMBOL)
         if listing.market_id in (0, 1):
             raise MainnetBlocked("refusing a Lighter market id that looks like a mainnet default")
-        book_url = (LIGHTER_REST.rstrip("/")
+        book_url = (lighter_rest.rstrip("/")
                     + f"/api/v1/orderBookOrders?market_id={spec.market_id}&limit=1")
         guard.check_endpoint(ModelVenueId.LIGHTER, book_url)
         top = parse_order_book_top(fetch_public_json(book_url, guard=inner))
@@ -223,7 +325,7 @@ def make_execute_client(venue: str, guard: MainnetUrlGuard, environ: Mapping[str
     far = far_touch_price(mid, book["tick"], Side.BUY, fraction=FAR_BUY_FRACTION)
     qty = align_qty(Q_USD / mid, book["lot"], far, min_base=book["min_base"], min_quote=book["min_quote"])
     order = smoke.build_dummy_order(venue_id, SYMBOL, native, qty, far, clock.now_ms(),
-                                    intent_id=f"phase19-{venue}")
+                                    intent_id=f"phase19-{venue}-{clock.now_ms()}")
     return _FarClient(adapter, order)
 
 
@@ -250,14 +352,22 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     venues = ("arcus", "entropy", "lighter") if args.venue == "all" else (args.venue,)
     clock = SystemClock()
+    endpoints: dict[str, str] = {}
+    lighter_rest = lighter_ws = None
+    if args.execute_testnet and "lighter" in venues:
+        profile = lighter_profile_for_account(guard, os.environ)
+        lighter_rest, lighter_ws = profile.rest_url, profile.ws_url
+        endpoints["lighter"] = lighter_rest
 
     def client_for(venue: str) -> _FarClient:
-        return make_execute_client(venue, guard, os.environ, clock)
+        return make_execute_client(venue, guard, os.environ, clock,
+                                   lighter_rest=lighter_rest, lighter_ws=lighter_ws)
 
     try:
         report = verify_venues(
             venues, execute=args.execute_testnet, environ=os.environ, clock=clock, public_probe=public_probe,
-            lifecycle_client=client_for if args.execute_testnet else None)
+            lifecycle_client=client_for if args.execute_testnet else None,
+            endpoints=endpoints or None)
     except MainnetBlocked as exc:
         print(str(exc), file=sys.stderr)
         return 1

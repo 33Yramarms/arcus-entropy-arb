@@ -547,11 +547,19 @@ async def fetch_lighter_order_book_details() -> IsolatedBody:
 
 
 async def _fetch_one_book(session: aiohttp.ClientSession, clock: Clock, exchange: str, symbol: str,
-                          market_id: int | None) -> BookFetch:
+                          market_id: int | None, depth_levels: int | None = None) -> BookFetch:
     url = ""
     try:
+        if depth_levels is not None and (
+                isinstance(depth_levels, bool) or not isinstance(depth_levels, int)
+                or depth_levels < 1 or depth_levels > 100):
+            return BookFetch(exchange, symbol, "", None, "depth levels must be 1..100", clock.now_ms())
         if exchange == "arcus":
-            url = f"{ARCUS_REST}/v1/bbo/{url_quote(symbol, safe='-._')}"
+            quoted = url_quote(symbol, safe="-._")
+            if depth_levels is None:
+                url = f"{ARCUS_REST}/v1/bbo/{quoted}"
+            else:
+                url = f"{ARCUS_REST}/v1/l2OrderBook/{quoted}?nLevels={depth_levels}"
             body = await _get_json(session, url, REST_TIMEOUT_S)
         elif exchange == "entropy":
             url = f"POST {HL_INFO} l2Book"
@@ -559,7 +567,8 @@ async def _fetch_one_book(session: aiohttp.ClientSession, clock: Clock, exchange
         elif exchange == "lighter":
             if isinstance(market_id, bool) or not isinstance(market_id, int) or market_id < 0:
                 return BookFetch(exchange, symbol, "", None, "lighter market_id missing", clock.now_ms())
-            url = f"{LIGHTER_REST}/orderBookOrders?market_id={market_id}&limit=1"
+            limit = 1 if depth_levels is None else depth_levels
+            url = f"{LIGHTER_REST}/orderBookOrders?market_id={market_id}&limit={limit}"
             body = await _get_json(session, url, REST_TIMEOUT_S)
         else:
             return BookFetch(exchange, symbol, "", None, f"unknown exchange {exchange}", clock.now_ms())
@@ -569,16 +578,16 @@ async def _fetch_one_book(session: aiohttp.ClientSession, clock: Clock, exchange
 
 
 async def _scan_venue(session: aiohttp.ClientSession, clock: Clock, exchange: str,
-                      jobs: list[tuple[str, int | None]]) -> list[BookFetch]:
+                      jobs: list[tuple[str, int | None]], depth_levels: int | None = None) -> list[BookFetch]:
     gap = _SCAN_GAP_MS[exchange]
     out: list[BookFetch] = []
     for index, (symbol, market_id) in enumerate(jobs):
         if index:
             await asyncio.sleep(gap / 1000)
-        fetched = await _fetch_one_book(session, clock, exchange, symbol, market_id)
+        fetched = await _fetch_one_book(session, clock, exchange, symbol, market_id, depth_levels)
         if fetched.error and "429" in fetched.error:
             await asyncio.sleep(gap / 1000)
-            fetched = await _fetch_one_book(session, clock, exchange, symbol, market_id)
+            fetched = await _fetch_one_book(session, clock, exchange, symbol, market_id, depth_levels)
         out.append(fetched)
     return out
 
@@ -608,8 +617,34 @@ async def fetch_scan_books(clock: Clock, jobs: tuple[tuple[str, str, int | None]
     return tuple(out)
 
 
+async def fetch_depth_books(clock: Clock, jobs: tuple[tuple[str, str, int | None], ...],
+                            n_levels: int = 20) -> tuple[BookFetch, ...]:
+    """Public L2 snapshots for an executable-size walk. No credentials and no orders.
+
+    Arcus ``GET /v1/l2OrderBook/{market}``, Entropy ``l2Book``, Lighter ``orderBookOrders``.
+    Same per-venue spacing as :func:`fetch_scan_books`. ``n_levels`` is 1..100.
+    """
+    grouped: dict[str, list[tuple[str, int | None]]] = {name: [] for name in _SCAN_VENUES}
+    unknown: list[BookFetch] = []
+    for exchange, symbol, market_id in jobs:
+        if exchange not in grouped:
+            unknown.append(BookFetch(exchange, symbol, "", None, f"unknown exchange {exchange}", clock.now_ms()))
+            continue
+        grouped[exchange].append((symbol, market_id))
+    if not any(grouped.values()):
+        return tuple(unknown)
+    async with aiohttp.ClientSession() as session:
+        batches = await asyncio.gather(*[
+            _scan_venue(session, clock, exchange, grouped[exchange], n_levels) for exchange in _SCAN_VENUES])
+    out: list[BookFetch] = []
+    for batch in batches:
+        out.extend(batch)
+    out.extend(unknown)
+    return tuple(out)
+
+
 __all__ = ["ARCUS_WS", "ENTROPY_DEX", "HL_WS", "KRAKEN_REST", "LIGHTER_WS", "Backoff", "BookFetch", "IsolatedBody",
            "LiveTransport", "MarketUniverseBodies", "PegPoller", "ReconnectRequested", "RestReconcile",
-           "SessionStats", "SpecBodies", "VenueSession", "fetch_lighter_order_book_details",
+           "SessionStats", "SpecBodies", "VenueSession", "fetch_depth_books", "fetch_lighter_order_book_details",
            "fetch_market_universe_bodies", "fetch_scan_books", "fetch_spec_bodies", "hl_l2book_fetcher",
            "kraken_ticker_fetcher", "sleep_ms"]

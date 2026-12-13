@@ -43,7 +43,9 @@ def test_src_is_scanned() -> None:
             # Phase 12: read-only market-universe parsers
             "market_universe.py",
             # Phase 13: canonical instrument mapping (no network)
-            "canonical_mapping.py"} <= names
+            "canonical_mapping.py",
+            # Phase 14: universe diff and top-of-book quality (no network)
+            "universe_scanner.py"} <= names
 
 
 def test_no_float_anywhere_in_src() -> None:
@@ -159,7 +161,7 @@ def test_runtime_decimal_guards_refuse_float() -> None:
 
 # ------------------------------------------------------------------ Sprint 4A: Sans-I/O boundary
 PURE_MODULES = {"models.py", "evaluator.py", "risk.py", "registry.py", "registry_sync.py", "market_universe.py",
-                "canonical_mapping.py",
+                "canonical_mapping.py", "universe_scanner.py",
                 "hl_format.py", "presets.py",
                 "aggregator.py", "dec.py", "clock.py", "instruments.py",
                 # Sprint 4B: execution stack is Sans-I/O too (no network, no file I/O, no storage import)

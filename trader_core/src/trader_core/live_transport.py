@@ -43,6 +43,7 @@ import logging
 import random
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
+from urllib.parse import quote as url_quote
 
 import aiohttp
 import websockets
@@ -520,7 +521,95 @@ async def fetch_market_universe_bodies(clock: Clock) -> MarketUniverseBodies:
     return MarketUniverseBodies(clock.now_ms(), arcus, meta, spot, dexs, lighter)
 
 
-__all__ = ["ARCUS_WS", "ENTROPY_DEX", "HL_WS", "KRAKEN_REST", "LIGHTER_WS", "Backoff", "IsolatedBody", "LiveTransport",
-           "MarketUniverseBodies", "PegPoller", "ReconnectRequested", "RestReconcile", "SessionStats", "SpecBodies",
-           "VenueSession", "fetch_market_universe_bodies", "fetch_spec_bodies", "hl_l2book_fetcher",
+# Phase 14 public books. Gaps keep each venue serial so a full-universe scan stays under the published
+# REST budgets: Lighter anonymous 60 requests / minute (phase0 REST_PACING_MS), HL l2Book weight 2
+# inside the 1200 weight / minute info budget. The seconds conversion below is a timeout, never a price.
+_SCAN_GAP_MS = {"arcus": 100, "entropy": 200, "lighter": 1_100}
+_SCAN_VENUES = ("arcus", "entropy", "lighter")
+
+
+@dataclass(frozen=True)
+class BookFetch:
+    """One public top-of-book read. ``error`` isolates that symbol; other symbols still return."""
+    exchange: str
+    symbol: str
+    source_url: str
+    body: Any | None
+    error: str | None
+    recv_ms: int
+
+
+async def fetch_lighter_order_book_details() -> IsolatedBody:
+    """Unauthenticated ``GET /orderBookDetails`` so a scan can resolve ``symbol -> market_id``."""
+    url = f"{LIGHTER_REST}/orderBookDetails"
+    async with aiohttp.ClientSession() as session:
+        return await _isolated(url, lambda: _get_json(session, url, UNIVERSE_TIMEOUT_S))
+
+
+async def _fetch_one_book(session: aiohttp.ClientSession, clock: Clock, exchange: str, symbol: str,
+                          market_id: int | None) -> BookFetch:
+    url = ""
+    try:
+        if exchange == "arcus":
+            url = f"{ARCUS_REST}/v1/bbo/{url_quote(symbol, safe='-._')}"
+            body = await _get_json(session, url, REST_TIMEOUT_S)
+        elif exchange == "entropy":
+            url = f"POST {HL_INFO} l2Book"
+            body = await _hl_info(session, {"type": "l2Book", "coin": symbol}, REST_TIMEOUT_S)
+        elif exchange == "lighter":
+            if isinstance(market_id, bool) or not isinstance(market_id, int) or market_id < 0:
+                return BookFetch(exchange, symbol, "", None, "lighter market_id missing", clock.now_ms())
+            url = f"{LIGHTER_REST}/orderBookOrders?market_id={market_id}&limit=1"
+            body = await _get_json(session, url, REST_TIMEOUT_S)
+        else:
+            return BookFetch(exchange, symbol, "", None, f"unknown exchange {exchange}", clock.now_ms())
+        return BookFetch(exchange, symbol, url, body, None, clock.now_ms())
+    except Exception as exc:
+        return BookFetch(exchange, symbol, url, None, _error_text(exc), clock.now_ms())
+
+
+async def _scan_venue(session: aiohttp.ClientSession, clock: Clock, exchange: str,
+                      jobs: list[tuple[str, int | None]]) -> list[BookFetch]:
+    gap = _SCAN_GAP_MS[exchange]
+    out: list[BookFetch] = []
+    for index, (symbol, market_id) in enumerate(jobs):
+        if index:
+            await asyncio.sleep(gap / 1000)
+        fetched = await _fetch_one_book(session, clock, exchange, symbol, market_id)
+        if fetched.error and "429" in fetched.error:
+            await asyncio.sleep(gap / 1000)
+            fetched = await _fetch_one_book(session, clock, exchange, symbol, market_id)
+        out.append(fetched)
+    return out
+
+
+async def fetch_scan_books(clock: Clock, jobs: tuple[tuple[str, str, int | None], ...]) -> tuple[BookFetch, ...]:
+    """Public Arcus BBO, Entropy ``l2Book``, and Lighter ``orderBookOrders``. No credentials and no orders.
+
+    ``jobs`` are ``(exchange, symbol, market_id)``. ``market_id`` is used only for Lighter.
+    Venues run together. Inside one venue, requests are serial with ``_SCAN_GAP_MS``.
+    """
+    grouped: dict[str, list[tuple[str, int | None]]] = {name: [] for name in _SCAN_VENUES}
+    unknown: list[BookFetch] = []
+    for exchange, symbol, market_id in jobs:
+        if exchange not in grouped:
+            unknown.append(BookFetch(exchange, symbol, "", None, f"unknown exchange {exchange}", clock.now_ms()))
+            continue
+        grouped[exchange].append((symbol, market_id))
+    if not any(grouped.values()):
+        return tuple(unknown)
+    async with aiohttp.ClientSession() as session:
+        batches = await asyncio.gather(*[
+            _scan_venue(session, clock, exchange, grouped[exchange]) for exchange in _SCAN_VENUES])
+    out: list[BookFetch] = []
+    for batch in batches:
+        out.extend(batch)
+    out.extend(unknown)
+    return tuple(out)
+
+
+__all__ = ["ARCUS_WS", "ENTROPY_DEX", "HL_WS", "KRAKEN_REST", "LIGHTER_WS", "Backoff", "BookFetch", "IsolatedBody",
+           "LiveTransport", "MarketUniverseBodies", "PegPoller", "ReconnectRequested", "RestReconcile",
+           "SessionStats", "SpecBodies", "VenueSession", "fetch_lighter_order_book_details",
+           "fetch_market_universe_bodies", "fetch_scan_books", "fetch_spec_bodies", "hl_l2book_fetcher",
            "kraken_ticker_fetcher", "sleep_ms"]

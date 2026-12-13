@@ -1,0 +1,275 @@
+"""Read-only testnet probe, with an explicit far post-only lifecycle behind ``--execute-testnet``.
+
+TESTNET ONLY. Refuses ``--live``, ``.env.mainnet``, and any URL the testnet EnvironmentGuard
+does not already allow. Default mode sends no orders.
+
+  uv run python scripts/run_testnet_verification.py --venue all
+  uv run python scripts/run_testnet_verification.py --venue entropy --execute-testnet
+
+Writes ``reports/phase19_testnet_verification.json`` (gitignored).
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+from decimal import Decimal
+from pathlib import Path
+from typing import Mapping
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from trader_core.clock import SystemClock  # noqa: E402
+from trader_core.dec import ZERO  # noqa: E402
+from trader_core.exec_arcus import fetch_markets  # noqa: E402
+from trader_core.exec_base import VenueId  # noqa: E402
+from trader_core.exec_hyperliquid import fetch_all_mids  # noqa: E402
+from trader_core.exec_lighter import fetch_public_json  # noqa: E402
+from trader_core.models import VenueId as ModelVenueId  # noqa: E402
+from trader_core.testnet_verifier import (  # noqa: E402
+    FAILED, MainnetBlocked, MainnetUrlGuard, render_text, verify_venues,
+)
+
+DEFAULT_OUT = ROOT / "reports" / "phase19_testnet_verification.json"
+DEFAULT_ENV = ROOT / ".env"
+Q_USD = Decimal("10")
+SYMBOL = "BTC"
+
+
+def _refuse_live(argv: list[str]) -> None:
+    if "--live" in argv:
+        raise MainnetBlocked("refusing --live")
+
+
+def load_testnet_dotenv(path: Path, guard: MainnetUrlGuard) -> None:
+    """Load a testnet dotenv file. The path is rejected before it is read."""
+    guard.assert_env_file(path)
+    if not path.is_file():
+        return
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip().strip("'").strip('"')
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def public_probe(venue: str, url: str, guard: MainnetUrlGuard) -> str:
+    inner = guard.environment_guard
+    if venue == "arcus":
+        body = fetch_markets(inner, url, "BTC-USD")
+        if not isinstance(body, (dict, list)) or not body:
+            raise RuntimeError("empty markets payload")
+        return "public GET /v1/markets"
+    if venue == "entropy":
+        mids = fetch_all_mids(inner, url)
+        if not mids:
+            raise RuntimeError("empty allMids payload")
+        return "public POST /info allMids"
+    if venue == "lighter":
+        target = url.rstrip("/") + "/api/v1/orderBookDetails"
+        guard.check_endpoint(ModelVenueId.LIGHTER, target)
+        body = fetch_public_json(target, guard=inner)
+        if not isinstance(body, dict) or not body:
+            raise RuntimeError("empty orderBookDetails payload")
+        return "public GET /api/v1/orderBookDetails"
+    raise KeyError(venue)
+
+
+class _FarClient:
+    """One event loop, one far post-only order: place, query, cancel."""
+
+    def __init__(self, adapter: object, order: object) -> None:
+        self._adapter = adapter
+        self._order = order
+        self._loop = asyncio.new_event_loop()
+        self._closed = False
+
+    def place(self) -> dict[str, object]:
+        try:
+            self._loop.run_until_complete(self._adapter.submit_order(self._order))  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "status": "rejected", "filled_qty": "0", "error": type(exc).__name__}
+        request = self._order.request  # type: ignore[attr-defined]
+        return {"ok": True, "status": "submitted", "filled_qty": "0",
+                "price": format(request.price, "f"), "qty": format(request.qty, "f")}
+
+    def query(self) -> dict[str, object]:
+        try:
+            found = self._loop.run_until_complete(
+                self._adapter.query_order(self._order.client_order_id))  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "status": "error", "filled_qty": "0", "error": type(exc).__name__}
+        state = found.found
+        if state is None:
+            return {"ok": True, "status": "not_found", "filled_qty": "0"}
+        return {"ok": True, "status": state.status.value, "filled_qty": format(state.filled_qty, "f")}
+
+    def cancel(self) -> dict[str, object]:
+        try:
+            self._loop.run_until_complete(self._adapter.cancel_order(self._order))  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "status": "cancel_failed", "filled_qty": "0", "error": type(exc).__name__}
+        return {"ok": True, "status": "cancel_sent", "filled_qty": "0"}
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            closer = getattr(self._adapter, "aclose", None)
+            if closer is not None:
+                self._loop.run_until_complete(closer())
+        finally:
+            self._loop.close()
+
+
+def _venue_id(venue: str) -> VenueId:
+    return {"arcus": VenueId.ARCUS, "entropy": VenueId.HYPERLIQUID, "lighter": VenueId.LIGHTER}[venue]
+
+
+def make_execute_client(venue: str, guard: MainnetUrlGuard, environ: Mapping[str, str], clock: SystemClock) -> _FarClient:
+    """Build one far post-only client from the existing testnet adapters. Not used in read-only mode."""
+    import run_testnet_smoke as smoke
+    from trader_core.dead_man_switch import lighter_dms_config
+    from trader_core.exec_arcus import TESTNET_REST as ARCUS_REST, TESTNET_WS as ARCUS_WS, ArcusExecution, fetch_bbo
+    from trader_core.exec_hyperliquid import (
+        TESTNET_REST as HL_REST, TESTNET_WS as HL_WS, HyperliquidExecution,
+    )
+    from trader_core.exec_lighter import (
+        TESTNET_CHAIN_ID, TESTNET_REST as LIGHTER_REST, TESTNET_WS as LIGHTER_WS, LighterExecution,
+        LocalHttpLighterSigner,
+    )
+    from trader_core.lighter_rest import market_spec_for_symbol, mid_from_top, parse_order_book_details, parse_order_book_top
+    from trader_core.order_align import FAR_BUY_FRACTION, align_qty, far_touch_price
+    from trader_core.registry_sync import load_config, parse_arcus_specs, registry_from_config
+    from trader_core.models import Side
+
+    if guard.env != "testnet":
+        raise MainnetBlocked("refusing execute outside testnet")
+    inner = guard.environment_guard
+    venue_id = _venue_id(venue)
+    doc = load_config(ROOT / "config" / "instruments.json")
+    if venue == "lighter":
+        details_url = LIGHTER_REST.rstrip("/") + "/api/v1/orderBookDetails"
+        guard.check_endpoint(ModelVenueId.LIGHTER, details_url)
+        details = fetch_public_json(details_url, guard=inner)
+        doc = smoke.overlay_lighter_specs(doc, details, [SYMBOL])
+    if venue == "arcus":
+        markets = fetch_markets(inner, ARCUS_REST, "BTC-USD")
+        doc = smoke.overlay_arcus_specs(doc, markets, [SYMBOL])
+    registry = registry_from_config(doc, symbols=[SYMBOL])
+    listing = registry.listing(venue_id, SYMBOL)
+    if listing is None:
+        raise RuntimeError(f"{SYMBOL} is not listed on {venue}")
+    native = listing.native_symbol
+    if venue == "arcus":
+        adapter = ArcusExecution(
+            inner, clock, registry, secret_hex=environ["ARCUS_TESTNET_SK"],
+            api_key_hex=environ["ARCUS_TESTNET_API_KEY"], address=environ["ARCUS_TESTNET_ADDRESS"],
+            account_index=int(environ.get("ARCUS_TESTNET_ACCOUNT_INDEX") or "0"),
+            rest_url=ARCUS_REST, ws_url=ARCUS_WS, dry_run=False)
+        mid, _top = fetch_bbo(inner, ARCUS_REST, native)
+        min_base = ZERO
+        specs = parse_arcus_specs(markets)
+        live = specs.get(native) or specs.get(f"{SYMBOL}-USD")
+        if live is not None:
+            min_base = smoke.extra_min_base(live)
+    elif venue == "entropy":
+        asset = smoke.parse_asset_index(environ.get("HL_TESTNET_ASSET_INDEX") or "")
+        if native not in asset:
+            raise RuntimeError(f"HL_TESTNET_ASSET_INDEX has no entry for {native}")
+        adapter = HyperliquidExecution(
+            inner, clock, secret_hex=environ["HL_TESTNET_AGENT_SK"],
+            account_address=environ["HL_TESTNET_ACCOUNT_ADDRESS"], asset_index=asset,
+            sz_decimals={native: smoke.lot_decimals(listing.lot_size)},
+            rest_url=HL_REST, ws_url=HL_WS, dry_run=False)
+        mids = fetch_all_mids(inner, HL_REST)
+        if native not in mids:
+            raise RuntimeError(f"testnet allMids has no mid for {native}")
+        mid = mids[native]
+        min_base = ZERO
+    else:
+        trade_idx = int(environ.get("LIGHTER_TESTNET_API_KEY_INDEX") or "4")
+        dms_raw = str(environ.get("LIGHTER_TESTNET_DMS_KEY_INDEX") or "").strip()
+        dms_idx = int(dms_raw) if dms_raw else trade_idx
+        cfg = lighter_dms_config(dms_key_slot=dms_idx, order_key_slot=trade_idx)
+        signer_url = str(environ.get("LIGHTER_SIGNER_URL") or "").strip()
+        guard.check_endpoint(ModelVenueId.LIGHTER, LIGHTER_REST)
+        adapter = LighterExecution(
+            inner, clock, registry, signer=LocalHttpLighterSigner(signer_url),
+            account_index=int(environ.get("LIGHTER_TESTNET_ACCOUNT_INDEX") or "0"),
+            api_key_index=cfg.order_key_slot or 0, dms_key_index=cfg.dms_key_slot or 1,
+            rest_url=LIGHTER_REST, ws_url=LIGHTER_WS, chain_id=TESTNET_CHAIN_ID, dry_run=False)
+        spec = market_spec_for_symbol(parse_order_book_details(details), SYMBOL)
+        if listing.market_id in (0, 1):
+            raise MainnetBlocked("refusing a Lighter market id that looks like a mainnet default")
+        book_url = (LIGHTER_REST.rstrip("/")
+                    + f"/api/v1/orderBookOrders?market_id={spec.market_id}&limit=1")
+        guard.check_endpoint(ModelVenueId.LIGHTER, book_url)
+        top = parse_order_book_top(fetch_public_json(book_url, guard=inner))
+        mid = mid_from_top(*top)
+        if mid is None:
+            mid = spec.mark_price
+        if mid is None:
+            raise RuntimeError("no Lighter testnet mid")
+        min_base = smoke.extra_min_base(spec)
+    book = smoke.book_spec(listing, min_base=min_base)
+    far = far_touch_price(mid, book["tick"], Side.BUY, fraction=FAR_BUY_FRACTION)
+    qty = align_qty(Q_USD / mid, book["lot"], far, min_base=book["min_base"], min_quote=book["min_quote"])
+    order = smoke.build_dummy_order(venue_id, SYMBOL, native, qty, far, clock.now_ms(),
+                                    intent_id=f"phase19-{venue}")
+    return _FarClient(adapter, order)
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    try:
+        _refuse_live(raw)
+    except MainnetBlocked as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--venue", default="all", choices=("arcus", "entropy", "lighter", "all"))
+    parser.add_argument("--execute-testnet", action="store_true",
+                        help="place, query, and cancel one far post-only order per ready venue")
+    parser.add_argument("--out", default=str(DEFAULT_OUT))
+    parser.add_argument("--env-file", default=str(DEFAULT_ENV))
+    args = parser.parse_args(raw)
+    guard = MainnetUrlGuard()
+    try:
+        load_testnet_dotenv(Path(args.env_file), guard)
+        guard.assert_process_env(os.environ)
+    except MainnetBlocked as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    venues = ("arcus", "entropy", "lighter") if args.venue == "all" else (args.venue,)
+    clock = SystemClock()
+
+    def client_for(venue: str) -> _FarClient:
+        return make_execute_client(venue, guard, os.environ, clock)
+
+    try:
+        report = verify_venues(
+            venues, execute=args.execute_testnet, environ=os.environ, clock=clock, public_probe=public_probe,
+            lifecycle_client=client_for if args.execute_testnet else None)
+    except MainnetBlocked as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    text = render_text(report)
+    print(text, end="" if text.endswith("\n") else "\n")
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"wrote {out}")
+    failed = [row["venue"] for row in report["venues"] if row["status"] == FAILED]
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

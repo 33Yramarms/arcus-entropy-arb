@@ -53,7 +53,9 @@ def test_src_is_scanned() -> None:
             # Phase 17: offline multi-asset paper engine (no network)
             "multi_asset_paper.py",
             # Phase 18: offline risk posture and per-venue breakers (no network)
-            "risk_state_machine.py"} <= names
+            "risk_state_machine.py",
+            # Phase 19: testnet URL guard and per-venue verification records (no network import)
+            "testnet_verifier.py"} <= names
 
 
 def test_no_float_anywhere_in_src() -> None:
@@ -171,6 +173,7 @@ def test_runtime_decimal_guards_refuse_float() -> None:
 PURE_MODULES = {"models.py", "evaluator.py", "risk.py", "registry.py", "registry_sync.py", "market_universe.py",
                 "canonical_mapping.py", "universe_scanner.py", "opportunity_ranker.py",
                 "capital_allocator.py", "multi_asset_paper.py", "risk_state_machine.py",
+                "testnet_verifier.py",
                 "hl_format.py", "presets.py",
                 "aggregator.py", "dec.py", "clock.py", "instruments.py",
                 # Sprint 4B: execution stack is Sans-I/O too (no network, no file I/O, no storage import)

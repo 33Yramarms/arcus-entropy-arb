@@ -32,7 +32,8 @@ from trader_core.oms import OrderStatus  # noqa: E402
 from trader_core.exec_lighter import fetch_public_json  # noqa: E402
 from trader_core.models import VenueId as ModelVenueId  # noqa: E402
 from trader_core.testnet_verifier import (  # noqa: E402
-    FAILED, MainnetBlocked, MainnetUrlGuard, hyperliquid_info_user, render_text, verify_venues,
+    FAILED, MainnetBlocked, MainnetUrlGuard, hyperliquid_info_user, render_text, summarize_lighter_tx,
+    verify_venues,
 )
 
 DEFAULT_OUT = ROOT / "reports" / "phase19_testnet_verification.json"
@@ -113,8 +114,10 @@ class _FarClient:
             return {"ok": False, "status": "rejected", "filled_qty": "0", "error": note}
         self._placed = True
         request = self._order.request  # type: ignore[attr-defined]
-        return {"ok": True, "status": "submitted", "filled_qty": "0",
-                "price": format(request.price, "f"), "qty": format(request.qty, "f")}
+        result: dict[str, object] = {"ok": True, "status": "submitted", "filled_qty": "0",
+                                     "price": format(request.price, "f"), "qty": format(request.qty, "f")}
+        result.update(self._place_ack_fields())
+        return result
 
     def query(self) -> dict[str, object]:
         self._queries += 1
@@ -148,6 +151,21 @@ class _FarClient:
         if note:
             return {"ok": False, "status": "cancel_failed", "filled_qty": "0", "error": note}
         return {"ok": True, "status": "cancel_sent", "filled_qty": "0"}
+
+    def _place_ack_fields(self) -> dict[str, object]:
+        extra: dict[str, object] = {}
+        coi = getattr(self._order, "client_order_index", None)
+        if coi is not None:
+            extra["client_order_index"] = str(coi)
+        ack = getattr(self._adapter, "_phase19_place_ack", None)
+        if isinstance(ack, dict):
+            if ack.get("code") is not None:
+                extra["code"] = ack.get("code")
+            if ack.get("tx_hash"):
+                extra["tx_hash"] = str(ack["tx_hash"])
+            if ack.get("message"):
+                extra["message"] = str(ack["message"])[:180]
+        return extra
 
     def close(self) -> None:
         if self._closed:
@@ -192,6 +210,19 @@ def _exchange_note(data: Any) -> str:
         if isinstance(item, dict) and item.get("error"):
             return str(item["error"])[:180]
     return ""
+
+
+def _watch_lighter_ack(adapter: object) -> None:
+    """Remember the create-order ack. Does not change what the adapter sends or returns."""
+    orig = adapter._send_tx  # type: ignore[attr-defined]
+
+    async def watching(rec: Mapping[str, Any]) -> Any:
+        data = await orig(rec)
+        if isinstance(rec, Mapping) and rec.get("client_order_index") is not None:
+            setattr(adapter, "_phase19_place_ack", data)
+        return data
+
+    adapter._send_tx = watching  # type: ignore[attr-defined]
 
 
 def _watch_exchange(adapter: object) -> None:
@@ -310,6 +341,7 @@ def make_execute_client(venue: str, guard: MainnetUrlGuard, environ: Mapping[str
             account_index=int(environ.get("LIGHTER_TESTNET_ACCOUNT_INDEX") or "0"),
             api_key_index=cfg.order_key_slot or 0, dms_key_index=cfg.dms_key_slot or 1,
             rest_url=lighter_rest, ws_url=lighter_ws, chain_id=TESTNET_CHAIN_ID, dry_run=False)
+        _watch_lighter_ack(adapter)
         spec = market_spec_for_symbol(parse_order_book_details(details), SYMBOL)
         if listing.market_id in (0, 1):
             raise MainnetBlocked("refusing a Lighter market id that looks like a mainnet default")
@@ -365,11 +397,20 @@ def main(argv: list[str] | None = None) -> int:
         return make_execute_client(venue, guard, os.environ, clock,
                                    lighter_rest=lighter_rest, lighter_ws=lighter_ws)
 
+    def lookup_lighter_tx(tx_hash: str) -> dict[str, object]:
+        if not lighter_rest:
+            raise RuntimeError("no lighter testnet host")
+        url = lighter_rest.rstrip("/") + "/api/v1/tx?by=hash&value=" + tx_hash
+        guard.check_endpoint(ModelVenueId.LIGHTER, url)
+        body = fetch_public_json(url, guard=guard.environment_guard)
+        return summarize_lighter_tx(body if isinstance(body, dict) else None)
+
     try:
         report = verify_venues(
             venues, execute=args.execute_testnet, environ=os.environ, clock=clock, public_probe=public_probe,
             lifecycle_client=client_for if args.execute_testnet else None,
-            endpoints=endpoints or None)
+            endpoints=endpoints or None,
+            tx_lookup=lookup_lighter_tx if args.execute_testnet and lighter_rest else None)
     except MainnetBlocked as exc:
         print(str(exc), file=sys.stderr)
         return 1

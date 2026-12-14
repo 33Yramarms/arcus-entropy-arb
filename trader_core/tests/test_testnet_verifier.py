@@ -8,7 +8,8 @@ import pytest
 from trader_core.exec_base import ARCUS_TESTNET, HYPERLIQUID_TESTNET, LIGHTER_RH_TESTNET
 from trader_core.testnet_verifier import (
     EXECUTE_TESTNET, FAILED, PASSED, READ_ONLY, READ_ONLY_OK, SKIPPED_NO_CREDENTIALS, TESTNET_UNAVAILABLE,
-    MainnetBlocked, MainnetUrlGuard, hyperliquid_info_user, verify_venues,
+    MainnetBlocked, MainnetUrlGuard, hyperliquid_info_user, render_text, summarize_lighter_tx,
+    verify_venues,
 )
 
 
@@ -191,3 +192,70 @@ def test_missing_master_does_not_invent_an_address() -> None:
     assert hyperliquid_info_user(_AGENT, _AGENT, None) == _AGENT
     assert hyperliquid_info_user(_AGENT, _AGENT, {"role": "agent", "data": {}}) == _AGENT
     assert hyperliquid_info_user(_AGENT, _AGENT, {"role": "agent", "data": {"user": _AGENT}}) == _AGENT
+
+
+class AckLifecycle(Lifecycle):
+    def place(self) -> dict[str, object]:
+        self.calls.append("place")
+        return {
+            "ok": True, "status": "submitted", "filled_qty": "0",
+            "code": 200, "tx_hash": "abc123", "message": "accepted", "client_order_index": "42",
+        }
+
+    def query(self) -> dict[str, object]:
+        self.calls.append("query")
+        self.queries += 1
+        if self.queries == 1:
+            return {"ok": True, "status": "not_found", "filled_qty": "0"}
+        return {"ok": True, "status": "not_found", "filled_qty": "0"}
+
+
+_LIGHTER_ENV = {"LIGHTER_TESTNET_API_SK": "abc", "LIGHTER_SIGNER_URL": "http://127.0.0.1:18080"}
+
+
+def test_place_ack_fields_are_kept_on_the_lifecycle() -> None:
+    client = AckLifecycle()
+    report = verify_venues(("lighter",), execute=True, environ=_LIGHTER_ENV,
+                           clock=Tick(), public_probe=_ok_probe, lifecycle_client=lambda _venue: client)
+    place = report["venues"][0]["order_lifecycle"]["place"]
+    assert place["code"] == 200
+    assert place["tx_hash"] == "abc123"
+    assert place["message"] == "accepted"
+    assert place["client_order_index"] == "42"
+    assert "tx" not in report["venues"][0]["order_lifecycle"]
+
+
+def test_not_found_query_records_the_public_tx_status() -> None:
+    seen: list[str] = []
+
+    def lookup(tx_hash: str) -> dict[str, object]:
+        seen.append(tx_hash)
+        return summarize_lighter_tx({
+            "code": 200, "status": 0, "message": "",
+            "event_info": '{"ae":"invalid price"}', "info": '{"Sig":"secret"}',
+        })
+
+    client = AckLifecycle()
+    report = verify_venues(("lighter",), execute=True, environ=_LIGHTER_ENV,
+                           clock=Tick(), public_probe=_ok_probe, lifecycle_client=lambda _venue: client,
+                           tx_lookup=lookup)
+    assert seen == ["abc123"]
+    tx = report["venues"][0]["order_lifecycle"]["tx"]
+    assert tx["status"] == 0
+    assert tx["status_name"] == "failed"
+    assert tx["reason"] == "invalid price"
+    assert "secret" not in render_text(report)
+    assert "tx_hash=abc123" in render_text(report)
+    assert "reason=invalid price" in render_text(report)
+
+
+def test_resting_query_does_not_look_up_the_tx() -> None:
+    def lookup(_tx_hash: str) -> dict[str, object]:
+        raise AssertionError("lookup")
+
+    client = Lifecycle()
+    report = verify_venues(("lighter",), execute=True, environ=_LIGHTER_ENV,
+                           clock=Tick(), public_probe=_ok_probe, lifecycle_client=lambda _venue: client,
+                           tx_lookup=lookup)
+    assert report["venues"][0]["status"] == PASSED
+    assert "tx" not in report["venues"][0]["order_lifecycle"]

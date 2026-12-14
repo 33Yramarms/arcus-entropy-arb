@@ -8,6 +8,7 @@ testnet ``EnvironmentGuard`` and refuses any other host, scheme, or mainnet sett
 """
 from __future__ import annotations
 
+import json
 from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Mapping, Protocol
@@ -184,9 +185,11 @@ def _step(call: Callable[[], Mapping[str, object]], clock: Clock) -> dict[str, o
         "status": body.get("status"),
         "filled_qty": str(body.get("filled_qty", "0")),
     }
-    for key in ("price", "qty"):
+    for key in ("price", "qty", "tx_hash", "message", "client_order_index"):
         if key in body and body[key] is not None:
             row[key] = str(body[key])
+    if "code" in body and body["code"] is not None:
+        row["code"] = body["code"]
     if row["ok"] is False:
         row["error"] = str(body.get("error") or "rejected")
     return row
@@ -204,13 +207,81 @@ def _status(row: Mapping[str, object] | None) -> str:
     return str(row["status"]).lower()
 
 
-def run_lifecycle(client: LifecycleClient, clock: Clock) -> dict[str, object]:
+_TX_STATUS_NAME = {0: "failed", 1: "pending", 2: "executed", 3: "pending_final"}
+_TX_REASON_KEYS = ("error", "message", "reason", "ae", "app_error")
+
+
+def _short_text(value: object, limit: int = 300) -> str:
+    text = str(value or "").strip()
+    return text[:limit]
+
+
+def _event_reason(event_info: object) -> str:
+    if not isinstance(event_info, str) or not event_info.strip():
+        return ""
+    try:
+        parsed = json.loads(event_info)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        for key in _TX_REASON_KEYS:
+            val = parsed.get(key)
+            if val not in (None, "", 0, "0"):
+                return _short_text(val)
+        return ""
+    if event_info.strip() not in ("{}", "null"):
+        return _short_text(event_info)
+    return ""
+
+
+def summarize_lighter_tx(body: Mapping[str, object] | None) -> dict[str, object]:
+    """Public tx lookup fields: status and failure text. Signed payloads are omitted."""
+    if not isinstance(body, Mapping):
+        return {"ok": False, "error": "bad result"}
+    status = body.get("status")
+    name = ""
+    if isinstance(status, int) and not isinstance(status, bool):
+        name = _TX_STATUS_NAME.get(status, "")
+    reason = _event_reason(body.get("event_info")) or _short_text(body.get("message"))
+    return {
+        "ok": True,
+        "code": body.get("code"),
+        "status": status,
+        "status_name": name,
+        "message": _short_text(body.get("message")),
+        "reason": reason,
+    }
+
+
+def _attach_tx_status(result: dict[str, object], tx_lookup: Callable[[str], Mapping[str, object]] | None) -> None:
+    if tx_lookup is None:
+        return
+    query = result.get("query")
+    place = result.get("place")
+    if not isinstance(query, dict) or not isinstance(place, dict):
+        return
+    if str(query.get("status") or "").lower() != "not_found":
+        return
+    tx_hash = str(place.get("tx_hash") or "").strip()
+    if not tx_hash:
+        return
+    try:
+        found = tx_lookup(tx_hash)
+    except Exception as exc:  # noqa: BLE001 — type name only, the message can carry response text
+        result["tx"] = {"ok": False, "error": type(exc).__name__}
+        return
+    result["tx"] = dict(found) if isinstance(found, Mapping) else {"ok": False, "error": "bad result"}
+
+
+def run_lifecycle(client: LifecycleClient, clock: Clock, *,
+                  tx_lookup: Callable[[str], Mapping[str, object]] | None = None) -> dict[str, object]:
     """Place, query, cancel, then query again. A successful place always attempts cancel."""
     place = _step(client.place, clock)
     result: dict[str, object] = {"attempted": True, "place": place, "query": None, "cancel": None}
     if not place["ok"]:
         result["cancel"] = _step(client.cancel, clock)
         result["passed"] = False
+        _attach_tx_status(result, tx_lookup)
         return result
     query = _step(client.query, clock)
     result["query"] = query
@@ -224,6 +295,7 @@ def run_lifecycle(client: LifecycleClient, clock: Clock) -> dict[str, object]:
     resting = _status(query) in _RESTING and _qty(query) == ZERO and query.get("ok") is True
     gone = _status(confirm) in _GONE and _qty(confirm) == ZERO and confirm.get("ok") is True
     result["passed"] = bool(resting and cancel.get("ok") is True and gone)
+    _attach_tx_status(result, tx_lookup)
     return result
 
 
@@ -247,6 +319,7 @@ def verify_venues(
         public_probe: Callable[[str, str, MainnetUrlGuard], str],
         lifecycle_client: Callable[[str], LifecycleClient] | None = None,
         endpoints: Mapping[str, str] | None = None,
+        tx_lookup: Callable[[str], Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
     """Validate every URL first. A mainnet URL aborts before any probe or order."""
     guard = MainnetUrlGuard()
@@ -258,7 +331,8 @@ def verify_venues(
         guard.check_endpoint(_VENUE_ID[venue], url)
         resolved[venue] = url
     records = [
-        _verify_one(venue, resolved[venue], guard, execute, environ, clock, public_probe, lifecycle_client)
+        _verify_one(venue, resolved[venue], guard, execute, environ, clock, public_probe, lifecycle_client,
+                    tx_lookup)
         for venue in selected
     ]
     return build_report(records, execute=execute)
@@ -268,6 +342,7 @@ def _verify_one(
         venue: str, url: str, guard: MainnetUrlGuard, execute: bool, environ: Mapping[str, str],
         clock: Clock, public_probe: Callable[[str, str, MainnetUrlGuard], str],
         lifecycle_client: Callable[[str], LifecycleClient] | None,
+        tx_lookup: Callable[[str], Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
     notes: list[str] = []
     if venue == "entropy":
@@ -312,7 +387,7 @@ def _verify_one(
         notes.append(f"client {type(exc).__name__}")
         return _record(venue, url, True, True, FAILED, latency, _blank_lifecycle(), _note_join(notes))
     try:
-        lifecycle = run_lifecycle(client, clock)
+        lifecycle = run_lifecycle(client, clock, tx_lookup=tx_lookup)
     finally:
         closer = getattr(client, "close", None)
         if closer is not None:
@@ -372,4 +447,18 @@ def render_text(report: Mapping[str, object]) -> str:
         lines.append(f"  endpoint: {row['testnet_endpoint']}")
         if row.get("notes"):
             lines.append(f"  notes: {row['notes']}")
+        if isinstance(life, dict):
+            place = life.get("place")
+            if isinstance(place, dict) and place.get("tx_hash"):
+                lines.append(
+                    "  place_ack: code={code} tx_hash={tx_hash} client_order_index={coi} message={message}".format(
+                        code=place.get("code"), tx_hash=place.get("tx_hash"),
+                        coi=place.get("client_order_index"), message=place.get("message") or ""))
+            tx = life.get("tx")
+            if isinstance(tx, dict):
+                lines.append(
+                    "  tx: status={status} code={code} reason={reason}".format(
+                        status=tx.get("status_name") or tx.get("status") or tx.get("error"),
+                        code=tx.get("code"),
+                        reason=tx.get("reason") or tx.get("message") or tx.get("error") or ""))
     return "\n".join(lines) + "\n"

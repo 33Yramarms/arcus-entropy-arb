@@ -109,6 +109,35 @@ class MainnetUrlGuard:
                 raise MainnetBlocked(f"refusing mainnet URL in {key}")
 
 
+def _eth_address(value: object) -> str:
+    text = str(value or "").strip().lower()
+    if len(text) != 42 or not text.startswith("0x"):
+        return ""
+    if any(ch not in "0123456789abcdef" for ch in text[2:]):
+        return ""
+    return text
+
+
+def hyperliquid_info_user(signer: str, configured: str, role_body: Mapping[str, object] | None) -> str:
+    """Address to pass as ``user`` on orderStatus and openOrders.
+
+    An API agent signs the order. The resting order belongs to the master account
+    that approved the agent, and that is the address info queries must use.
+    """
+    signer_n = _eth_address(signer)
+    configured_n = _eth_address(configured)
+    master = ""
+    if isinstance(role_body, Mapping) and str(role_body.get("role") or "").lower() == "agent":
+        data = role_body.get("data")
+        if isinstance(data, Mapping):
+            master = _eth_address(data.get("user") or data.get("master"))
+    if master and master != signer_n:
+        return master
+    if configured_n and configured_n != signer_n:
+        return configured_n
+    return configured_n or signer_n
+
+
 def documented_rest_url(venue: str) -> str:
     return _PROFILES[_known_venue(venue)].rest_url
 

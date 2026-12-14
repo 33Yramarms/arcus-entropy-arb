@@ -332,6 +332,23 @@ def fetch_all_mids(guard: EnvironmentGuard, rest_url: str = TESTNET_REST, *, tim
     return out
 
 
+def fetch_user_role(guard: EnvironmentGuard, user: str, rest_url: str = TESTNET_REST, *,
+                    timeout_s: int = 10) -> dict[str, Any]:
+    """Unauthenticated POST ``{"type": "userRole"}`` on the guarded testnet ``/info`` host."""
+    from urllib.request import Request, urlopen
+    guard.check_endpoint(VenueId.HYPERLIQUID, rest_url)
+    target = rest_url.rstrip("/") + "/info"
+    payload = json.dumps({"type": "userRole", "user": user}).encode("utf-8")
+    req = Request(target, data=payload, method="POST",
+                  headers={"User-Agent": "trader-core-testnet-smoke", "Content-Type": "application/json"})
+    with urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 — host already EnvironmentGuard-checked
+        raw = resp.read()
+    data = dec_loads(raw) if raw else {}
+    if not isinstance(data, dict):
+        raise BusinessRejectError(VenueId.HYPERLIQUID, "userRole did not return an object")
+    return data
+
+
 _HL_STATUS = {
     "open": OrderStatus.ACKED,
     "filled": OrderStatus.FILLED,
@@ -392,4 +409,4 @@ def fetch_perp_meta(guard: EnvironmentGuard, rest_url: str = TESTNET_REST, *,
 
 
 __all__ = ["TESTNET_REST", "TESTNET_WS", "HyperliquidExecution", "action_hash", "fetch_all_mids",
-           "fetch_perp_meta", "sign_l1_action"]
+           "fetch_perp_meta", "fetch_user_role", "sign_l1_action"]

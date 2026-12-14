@@ -8,7 +8,7 @@ import pytest
 from trader_core.exec_base import ARCUS_TESTNET, HYPERLIQUID_TESTNET, LIGHTER_RH_TESTNET
 from trader_core.testnet_verifier import (
     EXECUTE_TESTNET, FAILED, PASSED, READ_ONLY, READ_ONLY_OK, SKIPPED_NO_CREDENTIALS, TESTNET_UNAVAILABLE,
-    MainnetBlocked, MainnetUrlGuard, verify_venues,
+    MainnetBlocked, MainnetUrlGuard, hyperliquid_info_user, verify_venues,
 )
 
 
@@ -172,3 +172,22 @@ def test_failed_place_still_attempts_cancel() -> None:
     }, clock=Tick(), public_probe=_ok_probe, lifecycle_client=lambda _venue: client)
     assert report["venues"][0]["status"] == FAILED
     assert client.calls == ["place", "cancel"]
+
+
+_AGENT = "0x" + "11" * 20
+_MASTER = "0x" + "ab" * 20
+
+
+def test_info_query_uses_the_master_that_approved_the_agent() -> None:
+    role = {"role": "agent", "data": {"user": _MASTER.upper()}}
+    assert hyperliquid_info_user(_AGENT, _AGENT, role) == _MASTER
+
+
+def test_configured_master_is_used_when_the_signer_is_not_an_agent() -> None:
+    assert hyperliquid_info_user(_AGENT, _MASTER, {"role": "user"}) == _MASTER
+
+
+def test_missing_master_does_not_invent_an_address() -> None:
+    assert hyperliquid_info_user(_AGENT, _AGENT, None) == _AGENT
+    assert hyperliquid_info_user(_AGENT, _AGENT, {"role": "agent", "data": {}}) == _AGENT
+    assert hyperliquid_info_user(_AGENT, _AGENT, {"role": "agent", "data": {"user": _AGENT}}) == _AGENT

@@ -27,12 +27,12 @@ from trader_core.clock import SystemClock  # noqa: E402
 from trader_core.dec import ZERO  # noqa: E402
 from trader_core.exec_arcus import fetch_markets  # noqa: E402
 from trader_core.exec_base import VenueId  # noqa: E402
-from trader_core.exec_hyperliquid import fetch_all_mids, fetch_perp_meta  # noqa: E402
+from trader_core.exec_hyperliquid import fetch_all_mids, fetch_perp_meta, fetch_user_role  # noqa: E402
 from trader_core.oms import OrderStatus  # noqa: E402
 from trader_core.exec_lighter import fetch_public_json  # noqa: E402
 from trader_core.models import VenueId as ModelVenueId  # noqa: E402
 from trader_core.testnet_verifier import (  # noqa: E402
-    FAILED, MainnetBlocked, MainnetUrlGuard, render_text, verify_venues,
+    FAILED, MainnetBlocked, MainnetUrlGuard, hyperliquid_info_user, render_text, verify_venues,
 )
 
 DEFAULT_OUT = ROOT / "reports" / "phase19_testnet_verification.json"
@@ -290,6 +290,8 @@ def make_execute_client(venue: str, guard: MainnetUrlGuard, environ: Mapping[str
             account_address=environ["HL_TESTNET_ACCOUNT_ADDRESS"], asset_index=asset,
             sz_decimals={native: sz_decimals.get(native, smoke.lot_decimals(listing.lot_size))},
             rest_url=HL_REST, ws_url=HL_WS, dry_run=False)
+        role = fetch_user_role(inner, adapter.agent_address, HL_REST)
+        adapter.account = hyperliquid_info_user(adapter.agent_address, adapter.account, role)
         _watch_exchange(adapter)
         mids = fetch_all_mids(inner, HL_REST)
         if native not in mids:

@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import json
 
-from trader_core.canonical_mapping import (ELIGIBLE, INCOMPATIBLE, UNKNOWN, WATCH_ONLY, build_canonical_universe,
-                                           render_text)
+from trader_core.canonical_mapping import (ELIGIBLE, INCOMPATIBLE, UNKNOWN, USD_USDC_PARITY, WATCH_ONLY,
+                                           build_canonical_universe, render_text)
 
 STAMP = "2026-12-12T00:00:00.000Z"
 
@@ -60,7 +60,8 @@ def _instrument(report: dict, exchange: str, symbol: str) -> dict:
 def test_config_fills_only_explicit_fields_and_leaves_defaults_unknown() -> None:
     report = build_canonical_universe(_audit(
         _market("entropy", "io:NVDA", "NVDA", asset_class=UNKNOWN, quote_currency=UNKNOWN,
-                contract_multiplier=UNKNOWN, min_notional=UNKNOWN, contract_type=UNKNOWN),
+                settlement_currency=UNKNOWN, contract_multiplier=UNKNOWN, min_notional=UNKNOWN,
+                contract_type=UNKNOWN),
         _market("entropy", "BTC", "BTC", asset_class=UNKNOWN, quote_currency=UNKNOWN, min_notional=UNKNOWN,
                 contract_multiplier=UNKNOWN),
         _market("lighter", "NVDA", "NVDA", quote_currency=UNKNOWN, settlement_currency=UNKNOWN,
@@ -119,20 +120,48 @@ def test_untradable_statuses_are_incompatible() -> None:
     assert all(len(item["directions"]) == 2 for item in (ccc, ddd))
 
 
-def test_unknown_contract_type_and_settlement_stay_watch_only() -> None:
+def test_verified_arcus_entropy_underlyings_are_eligible() -> None:
     report = build_canonical_universe(_audit(
-        _market("arcus", "NVDA-USD", "NVDA", settlement_currency=UNKNOWN),
-        _market("entropy", "io:NVDA", "NVDA", contract_type=UNKNOWN, quote_currency="USDC"),
-        _market("lighter", "NVDA", "NVDA", settlement_currency="USDC", quote_currency="USDC"),
+        _market("arcus", "NVDA-USD", "NVDA", quote_currency="USD", settlement_currency=UNKNOWN, asset_class="equity"),
+        _market("entropy", "io:NVDA", "NVDA", contract_type=UNKNOWN, quote_currency=UNKNOWN,
+                settlement_currency="USDC", asset_class=UNKNOWN),
+        _market("arcus", "MU-USD", "MU", quote_currency="USD", settlement_currency=UNKNOWN, asset_class="equity"),
+        _market("entropy", "io:MU", "MU", contract_type=UNKNOWN, quote_currency=UNKNOWN,
+                settlement_currency="USDC", asset_class="equity"),
+        _market("lighter", "NVDA", "NVDA", settlement_currency=UNKNOWN, quote_currency=UNKNOWN),
+        _market("lighter", "MU", "MU", settlement_currency=UNKNOWN, quote_currency=UNKNOWN),
+    ), _config())
+    for underlying, symbol in (("NVDA", "io:NVDA"), ("MU", "io:MU")):
+        pair = _pair(report, "arcus_entropy", underlying, f"{underlying}-USD", symbol)
+        assert pair["eligibility"] == ELIGIBLE
+        assert pair["quote_parity_note"] == USD_USDC_PARITY
+        assert pair["reason_codes"] == []
+        assert _instrument(report, "entropy", symbol)["contract_type"] == "perpetual"
+    for underlying, symbol in (("NVDA", "NVDA"), ("MU", "MU")):
+        lighter = _pair(report, "arcus_lighter", underlying, f"{underlying}-USD", symbol)
+        assert lighter["eligibility"] == WATCH_ONLY
+        assert lighter["quote_parity_note"] is None
+        assert "settlement_currency_unknown" in lighter["reason_codes"]
+    assert report["hedge_pairs"]["arcus_entropy"]["eligible_underlyings"] == ["MU", "NVDA"]
+    assert report["hedge_pairs"]["arcus_lighter"]["eligible_underlyings"] == []
+
+
+def test_unresolved_fields_and_lighter_stay_watch_only() -> None:
+    report = build_canonical_universe(_audit(
+        _market("arcus", "NVDA-USD", "NVDA", settlement_currency=UNKNOWN, asset_class=UNKNOWN),
+        _market("entropy", "io:NVDA", "NVDA", contract_type=UNKNOWN, settlement_currency=UNKNOWN,
+                quote_currency=UNKNOWN, asset_class=UNKNOWN),
+        _market("lighter", "NVDA", "NVDA", settlement_currency=UNKNOWN, quote_currency=UNKNOWN),
     ), {"instruments": []})
     entropy = _pair(report, "arcus_entropy", "NVDA", "NVDA-USD", "io:NVDA")
     assert entropy["eligibility"] == WATCH_ONLY
+    assert entropy["quote_parity_note"] is None
     assert "contract_type_unknown" in entropy["reason_codes"]
     assert "settlement_currency_unknown" in entropy["reason_codes"]
     lighter = _pair(report, "arcus_lighter", "NVDA", "NVDA-USD", "NVDA")
     assert lighter["eligibility"] == WATCH_ONLY
-    assert lighter["reason_codes"] == ["settlement_currency_unknown"]
-    assert "NVDA" not in report["hedge_pairs"]["arcus_lighter"]["eligible_underlyings"]
+    assert lighter["quote_parity_note"] is None
+    assert "NVDA" not in report["hedge_pairs"]["arcus_entropy"]["eligible_underlyings"]
 
 
 def test_fully_specified_perpetuals_are_eligible_in_both_directions() -> None:
@@ -144,6 +173,10 @@ def test_fully_specified_perpetuals_are_eligible_in_both_directions() -> None:
     for key, symbol_b in (("arcus_lighter", "NVDA"), ("arcus_entropy", "io:NVDA")):
         pair = _pair(report, key, "NVDA", "NVDA-USD", symbol_b)
         assert pair["eligibility"] == ELIGIBLE and pair["reasons"] == []
+        if key == "arcus_entropy":
+            assert pair["quote_parity_note"] == USD_USDC_PARITY
+        else:
+            assert pair["quote_parity_note"] is None
         assert [item["direction"] for item in pair["directions"]] == [
             f"long_{key.split('_')[0]}_short_{key.split('_')[1]}",
             f"short_{key.split('_')[0]}_long_{key.split('_')[1]}",

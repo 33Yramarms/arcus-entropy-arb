@@ -158,12 +158,13 @@ def test_mocked_universe_counts_overlaps_and_does_not_invent_fields() -> None:
     assert entropy["asset_class_unknown"] == 7 and entropy["paused_or_untradable"] == 1
     assert entropy["status_unknown"] == 1
     assert entropy["status_counts"]["delisted"] == 1 and entropy["status_counts"]["active"] == 5
-    for gap in ("asset_class", "contract_type", "quote_currency", "contract_multiplier", "min_notional",
-                "funding_interval"):
+    for gap in ("asset_class", "quote_currency", "contract_multiplier", "min_notional", "funding_interval"):
         assert gap in entropy["field_gaps"]
+    assert "contract_type" not in entropy["field_gaps"]
     assert "settlement_currency" not in entropy["field_gaps"]
     ebtc = _by(report, "entropy", "io:BTC")
     assert ebtc["underlying"] == "BTC" and ebtc["settlement_currency"] == "USDC"
+    assert ebtc["contract_type"] == "perpetual"
     assert ebtc["quote_currency"] == UNKNOWN and ebtc["min_notional"] == UNKNOWN
     assert ebtc["contract_multiplier"] == UNKNOWN and ebtc["max_leverage"] == "40"
     assert ebtc["tick_size"] == "0.1" and ebtc["lot_size"] == "0.00001"
@@ -261,7 +262,9 @@ def test_missing_lighter_list_and_unknown_dex_are_errors_not_skips() -> None:
 
 def test_unresolved_collateral_stays_unknown() -> None:
     report = _audit(entropy_spot=_payload(SPOT_URL, {"tokens": [{"index": 4, "name": "USDT"}]}))
-    assert _by(report, "entropy", "io:BTC")["settlement_currency"] == UNKNOWN
+    row = _by(report, "entropy", "io:BTC")
+    assert row["settlement_currency"] == UNKNOWN
+    assert row["contract_type"] == UNKNOWN
     assert any("collateralToken 0" in item["error"] for item in report["errors"])
 
 

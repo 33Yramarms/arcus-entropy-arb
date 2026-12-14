@@ -30,11 +30,16 @@ def test_parsers_read_the_observed_live_fields() -> None:
     assert (nv_a.tick_size, nv_a.lot_size, nv_a.min_notional, nv_a.market_id, nv_a.quote_currency) == \
         (D("0.01"), D("0.0000001"), D(5), 28, "USD")
     assert (nv_a.maker_bps, nv_a.taker_bps, nv_a.fee_class) == (D(0), D("2.25"), "equity")
+    assert dict(nv_a.extra)["contract_type"] == "perpetual"
+    assert dict(nv_a.extra)["quote_asset"] == "USD"
     assert live[A]["BTC-USD"].fee_class == "crypto" and live[A]["BTC-USD"].taker_bps == D("4.5")
     # HL: szDecimals 3 -> 6-3 = 3 max decimals, lot 0.001; collateralToken 0 -> spotMeta "USDC"; io fee scale
     assert (nv_h.tick_size, nv_h.lot_size, nv_h.quote_currency, nv_h.min_notional) == (D("0.001"), D("0.001"), "USDC",
                                                                                           None)
     assert (nv_h.maker_bps, nv_h.taker_bps) == (D("0.30"), D("0.90"))
+    assert dict(nv_h.extra)["settlement_currency"] == "USDC"
+    assert dict(nv_h.extra)["contract_type"] == "perpetual"
+    assert "contract_type" not in dict(nv_l.extra)
     assert live[H]["BTC"].maker_bps == D("1.5") and live[H]["BTC"].lot_size == D("0.00001")
     # Lighter NVDA LIVE: price_decimals 3 / size_decimals 3 / min_quote 10 / market 110 (Sprint 3B fixture used 0.01)
     assert (nv_l.tick_size, nv_l.lot_size, nv_l.min_notional, nv_l.market_id, nv_l.multiplier) == \

@@ -14,6 +14,9 @@ Live field sources (bodies captured 2026-12-01, see tests/fixtures/rest_specs_tr
   value in REST -> ``min_notional`` is not compared (registry keeps the $10 working value, TODO: VERIFY_FROM_DOCS).
   Fees are not in REST either; the io deployer fee scale IS: ``scaleIfHip3 = s + 1 if s < 1 else 2 s``, growth ×0.1,
   on the 1.5 / 4.5 bps base tier (hyperliquid-docs trading/fees.md) -> compared with the registry fee class.
+  Arcus ``type=PERPETUAL`` is recorded as contract type ``perpetual`` and ``quoteAsset`` is the quote.
+  Entropy settlement is the ``spotMeta`` token name for ``meta.collateralToken``; that resolved name
+  marks the listing perpetual. Neither annotation is compared with the config file.
 * Lighter ``GET /api/v1/orderBookDetails`` -> ``order_book_details[]``: ``symbol``, ``market_id``, ``market_type``
   (``"perp"``), ``status`` (``"active"``), ``is_frozen``, ``price_decimals`` / ``size_decimals`` (tick / lot =
   ``10^-decimals``), ``min_quote_amount`` (USDC -> min notional), ``min_base_amount``, ``multiplier``. Per-market fee
@@ -107,15 +110,22 @@ def parse_arcus_specs(markets_body: Mapping[str, Any]) -> dict[str, LiveSpec]:
         cat = str(m.get("category") or "")
         mk, tk = m.get("effectiveMakerFeePpm"), m.get("effectiveTakerFeePpm")
         tiers = m.get("tickTiers") or []
+        quote_asset = m.get("quoteAsset")
+        quote = quote_asset.strip() if isinstance(quote_asset, str) else ""
+        extra = [("category", cat), ("minOrderSize", str(m.get("minOrderSize"))),
+                 ("tickTiers", json.dumps([{k: str(v) for k, v in t.items()} for t in tiers]))]
+        if m.get("type") == "PERPETUAL":
+            extra.append(("contract_type", "perpetual"))
+        if quote:
+            extra.append(("quote_asset", quote))
         out[name] = LiveSpec(
             venue=VenueId.ARCUS, native_symbol=name, active=m.get("status") == "ONLINE",
-            quote_currency=str(m.get("quoteAsset") or ""), multiplier=ONE, tick_size=D(m["tickSize"]),
+            quote_currency=quote, multiplier=ONE, tick_size=D(m["tickSize"]),
             lot_size=D(m["stepSize"]), min_notional=D(m["minOrderNotional"]), market_id=int(m["marketId"]),
             fee_class="crypto" if cat == "CRYPTO" else "equity",
             maker_bps=None if mk is None else D(mk) / PPM_PER_BPS,
             taker_bps=None if tk is None else D(tk) / PPM_PER_BPS,
-            extra=(("category", cat), ("minOrderSize", str(m.get("minOrderSize"))),
-                   ("tickTiers", json.dumps([{k: str(v) for k, v in t.items()} for t in tiers]))))
+            extra=tuple(extra))
     return out
 
 
@@ -143,13 +153,17 @@ def parse_hl_specs(meta_bodies: Mapping[str, Any], spot_meta: Mapping[str, Any] 
                     if dfs is not None else None
             else:
                 scale = ONE
+            extra = [("dex", dex), ("szDecimals", str(szd)), ("collateralToken", str(coll))]
+            if coll is not None and int(coll) in tokens:
+                extra.append(("settlement_currency", tokens[int(coll)]))
+                extra.append(("contract_type", "perpetual"))
             out[coin] = LiveSpec(
                 venue=VenueId.HYPERLIQUID, native_symbol=coin, active=not bool(a.get("isDelisted")),
                 quote_currency=quote, multiplier=ONE, tick_size=tick, lot_size=lot, min_notional=None, market_id=None,
                 fee_class=dex if dex else "core",
                 maker_bps=None if scale is None else HL_BASE_MAKER_BPS * scale,
                 taker_bps=None if scale is None else HL_BASE_TAKER_BPS * scale,
-                extra=(("dex", dex), ("szDecimals", str(szd)), ("collateralToken", str(coll))))
+                extra=tuple(extra))
     return out
 
 

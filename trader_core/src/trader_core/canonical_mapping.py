@@ -9,6 +9,9 @@ currency is never copied from quote currency.
 Hedge candidates are same-underlying listing pairs on Arcus×Lighter, Arcus×Entropy and Entropy×Lighter.
 Each pair is emitted in both directions. Untradable books and spot-versus-perp pairs are ``INCOMPATIBLE``.
 Unknown contract type, quote or settlement keeps a tradable same-type pair at ``WATCH_ONLY``.
+An Entropy row whose settlement currency was resolved stays a perpetual. A verified Arcus USD-quoted
+perpetual may pass the settlement check against a verified Entropy USDC-settled perpetual of the same
+asset class; that pair records ``quote_parity_note`` ``USD_USDC_PARITY``. Lighter is not part of that rule.
 """
 from __future__ import annotations
 
@@ -19,6 +22,7 @@ UNKNOWN = "UNKNOWN"
 ELIGIBLE = "ELIGIBLE"
 WATCH_ONLY = "WATCH_ONLY"
 INCOMPATIBLE = "INCOMPATIBLE"
+USD_USDC_PARITY = "USD_USDC_PARITY"
 
 REGISTRY_FIELDS = (
     "canonical_asset_id", "exchange", "exchange_symbol", "underlying", "asset_class", "contract_type",
@@ -49,6 +53,8 @@ POLICY = (
     "Hyperliquid core listings (fee_class core) are not applied to Entropy rows.",
     "asset_class us_equity_etf from the config maps to equity, the Phase 12 vocabulary.",
     "A missing contract type, quote or settlement is WATCH_ONLY. A non-tradable status or a spot/perp mix is INCOMPATIBLE.",
+    "Entropy with a resolved settlement currency and no contract type is a perpetual.",
+    "Arcus quote USD and Entropy settlement USDC pass the currency check when both are the same asset class and both are perpetual. The pair records USD_USDC_PARITY. Lighter is excluded.",
     "Both directions are emitted. Structural eligibility is the same for Long A/Short B and Short A/Long B.",
 )
 
@@ -164,6 +170,8 @@ def enrich_market(market: Mapping[str, Any], config: Mapping[tuple[str, str], Co
             elif hit.min_notional_source and hit.min_notional_source != "rest":
                 note = (f"skipped instruments.json min_notional for {row['exchange']} {row['exchange_symbol']} "
                         f"(source is not rest)")
+    if row["exchange"] == "entropy" and row["contract_type"] == UNKNOWN and row["settlement_currency"] != UNKNOWN:
+        row["contract_type"] = "perpetual"
     row["metadata_source"] = "phase12_audit+instruments.json" if filled else "phase12_audit"
     return {key: row[key] for key in REGISTRY_FIELDS}, tuple(filled), note
 
@@ -208,6 +216,27 @@ def _currency_reasons(row: Mapping[str, str], field: str, code: str) -> list[str
     return []
 
 
+def _is_perpetual(row: Mapping[str, str]) -> bool:
+    return row["contract_type"].casefold() == "perpetual"
+
+
+def _quote_parity(a: Mapping[str, str], b: Mapping[str, str]) -> tuple[Mapping[str, str], Mapping[str, str]] | None:
+    """Arcus USD quote with Entropy USDC settlement, same class, both perpetuals. Lighter never qualifies."""
+    if a["exchange"] == "arcus" and b["exchange"] == "entropy":
+        arcus, entropy = a, b
+    elif a["exchange"] == "entropy" and b["exchange"] == "arcus":
+        arcus, entropy = b, a
+    else:
+        return None
+    if not _is_perpetual(arcus) or not _is_perpetual(entropy):
+        return None
+    if arcus["asset_class"] == UNKNOWN or arcus["asset_class"] != entropy["asset_class"]:
+        return None
+    if arcus["quote_currency"].casefold() != "usd" or entropy["settlement_currency"].casefold() != "usdc":
+        return None
+    return arcus, entropy
+
+
 def _class_reasons(a: Mapping[str, str], b: Mapping[str, str]) -> list[str]:
     if a["asset_class"] != UNKNOWN and b["asset_class"] != UNKNOWN and a["asset_class"] != b["asset_class"]:
         return [f"asset class mismatch: {a['asset_class']} vs {b['asset_class']}"]
@@ -247,10 +276,17 @@ def evaluate_pair(a: Mapping[str, str], b: Mapping[str, str]) -> dict[str, Any]:
     type_blocks, type_watches = _type_reasons(a, b)
     blocks.extend(type_blocks)
     watches.extend(type_watches)
-    watches.extend(_currency_reasons(a, "settlement_currency", "settlement currency unknown"))
-    watches.extend(_currency_reasons(b, "settlement_currency", "settlement currency unknown"))
-    watches.extend(_currency_reasons(a, "quote_currency", "quote currency unknown"))
-    watches.extend(_currency_reasons(b, "quote_currency", "quote currency unknown"))
+    parity = _quote_parity(a, b)
+    for row, field, label in (
+            (a, "settlement_currency", "settlement currency unknown"),
+            (b, "settlement_currency", "settlement currency unknown"),
+            (a, "quote_currency", "quote currency unknown"),
+            (b, "quote_currency", "quote currency unknown")):
+        if parity is not None and row["exchange"] == "arcus" and field == "settlement_currency":
+            continue
+        if parity is not None and row["exchange"] == "entropy" and field == "quote_currency":
+            continue
+        watches.extend(_currency_reasons(row, field, label))
     blocks.extend(_class_reasons(a, b))
     reasons = blocks + watches
     if blocks:
@@ -259,7 +295,10 @@ def evaluate_pair(a: Mapping[str, str], b: Mapping[str, str]) -> dict[str, Any]:
         eligibility = WATCH_ONLY
     else:
         eligibility = ELIGIBLE
-    return {"eligibility": eligibility, "reasons": reasons, "reason_codes": _codes(reasons)}
+    return {
+        "eligibility": eligibility, "reasons": reasons, "reason_codes": _codes(reasons),
+        "quote_parity_note": USD_USDC_PARITY if parity is not None else None,
+    }
 
 
 def _leg(row: Mapping[str, str]) -> dict[str, str]:
@@ -307,6 +346,7 @@ def build_hedge_pairs(rows: list[Mapping[str, str]]) -> dict[str, Any]:
                         "a": _leg(a), "b": _leg(b), "directions": directions,
                         "eligibility": decision["eligibility"], "reasons": list(decision["reasons"]),
                         "reason_codes": list(decision["reason_codes"]),
+                        "quote_parity_note": decision["quote_parity_note"],
                     })
         groups[key] = {
             "underlying_intersections": len(commons),

@@ -37,8 +37,8 @@ ASSUMPTIONS = (
     "Missing payload fields are the string UNKNOWN. A missing multiplier, minimum notional or leverage is not filled with 0 or 1.",
     "Arcus asset_class comes from category: CRYPTO, EQUITIES, INDICES, FOREX, COMMODITIES. FOREX and COMMODITIES map to other. Any other category string stays UNKNOWN and is counted in unmapped_categories.",
     "us_equity_related counts asset_class equity and index only. A venue that does not publish a category contributes 0; the gap is in unknown_counts and field_gaps.",
-    "Arcus contract_type comes from type. Lighter contract_type comes from market_type (perp -> perpetual). Values outside perpetual/futures/rwa/cfd, including spot, stay UNKNOWN and are counted in unmapped_market_types.",
-    "Entropy metaAndAssetCtxs universe rows do not carry asset_class or contract_type, so both stay UNKNOWN. Fetching dex io does not invent a class.",
+    "Arcus contract_type comes from type (PERPETUAL -> perpetual) and quote_currency comes from quoteAsset. Lighter contract_type comes from market_type (perp -> perpetual). Values outside perpetual/futures/rwa/cfd, including spot, stay UNKNOWN and are counted in unmapped_market_types.",
+    "Entropy asset_class stays UNKNOWN: meta rows do not carry a category, and dex io does not invent one. Entropy contract_type is perpetual only when meta.collateralToken resolves to a spotMeta token name and the row itself has no type. An unresolved collateral leaves contract_type UNKNOWN.",
     "Arcus max_leverage is 1/initialMarginFraction when that field is present and positive. Lighter max_leverage is 10000/min_initial_margin_fraction when that integral field is present and positive. Entropy uses maxLeverage when present. A zero or missing source stays UNKNOWN.",
     "Entropy tick_size and lot_size come from szDecimals via hl_steps. Lighter tick and lot are 10^(-price_decimals) and 10^(-size_decimals) when those keys are present.",
     "Arcus lot_size is stepSize and min_notional is minOrderNotional. Lighter min_notional is min_quote_amount. Entropy does not publish a minimum notional on this payload, so min_notional is UNKNOWN.",
@@ -373,17 +373,28 @@ def parse_entropy(body: Any, *, settlement: str, source_url: str, fetched_at_utc
         name = _symbol(asset, "name")
         tick, lot = _entropy_steps(asset)
         row_settlement = _currency(asset, ("settlementAsset", "settlementCurrency", "collateralAsset"))
+        settlement_currency = row_settlement if row_settlement != UNKNOWN else settlement
         rows.append(_market(
             exchange="entropy", exchange_symbol=name, underlying=_entropy_underlying(name),
             asset_class=_from_keys(asset, _ASSET_KEYS, _ASSET, categories),
-            contract_type=_from_keys(asset, ("type", "market_type", "contractType"), _CONTRACT, types),
-            settlement_currency=row_settlement if row_settlement != UNKNOWN else settlement,
+            contract_type=_entropy_contract_type(asset, settlement_currency, types),
+            settlement_currency=settlement_currency,
             quote_currency=_currency(asset, ("quoteAsset", "quoteCurrency", "quote_currency")),
             contract_multiplier=_multiplier(asset), tick_size=tick, lot_size=lot,
             min_notional=_first_num(asset, ("minNotional", "min_notional", "minOrderNotional")),
             max_leverage=_keyed_num(asset, "maxLeverage"), funding_interval=_funding(asset),
             trading_status=_entropy_status(asset), source_url=source_url, fetched_at_utc=fetched_at_utc))
     return ParsedVenue(tuple(rows), tuple(errors), _counts(types), _counts(categories))
+
+
+def _entropy_contract_type(asset: Mapping[str, Any], settlement: str, types: dict[str, int]) -> str:
+    """Perpetual only after collateral resolution. An explicit type on the row still wins."""
+    type_keys = ("type", "market_type", "contractType")
+    if any(key in asset for key in type_keys):
+        return _from_keys(asset, type_keys, _CONTRACT, types)
+    if settlement != UNKNOWN:
+        return "perpetual"
+    return UNKNOWN
 
 
 def _first_num(row: Mapping[str, Any], keys: tuple[str, ...]) -> str:

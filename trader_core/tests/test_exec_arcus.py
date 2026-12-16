@@ -79,6 +79,40 @@ def test_constructor_and_submit_refuse_mainnet() -> None:
     assert ad.signed
 
 
+def test_cancel_open_orders_posts_each_working_order() -> None:
+    import asyncio
+
+    ad = _exec(dry=True)
+    ad.dry_run = False
+    calls: list[tuple[str, str]] = []
+
+    async def fake(method: str, path: str, *, body=None, headers=None, params=None) -> dict:  # noqa: ANN001
+        calls.append((method, path))
+        if method == "GET":
+            return {"orders": [
+                {"orderId": "1", "clientId": "c1", "marketId": 7, "createdAt": 1764633600002000},
+                {"orderId": "2", "clientId": "c2", "marketId": 8, "createdAt": 1764633600001000},
+            ]}
+        assert method == "POST" and path == "/v1/cancelOrder"
+        assert isinstance(body, dict) and body["clientId"] in ("c1", "c2")
+        return {"status": "ok"}
+
+    ad._request = fake  # type: ignore[method-assign]
+    result = asyncio.run(ad.cancel_open_orders())
+    assert result == {"cancelled": 2, "failed": 0, "truncated": False, "seen": 2}
+    assert calls == [("GET", "/v1/openOrders"), ("POST", "/v1/cancelOrder"), ("POST", "/v1/cancelOrder")]
+
+
+def test_cancel_open_orders_dry_run_does_not_connect() -> None:
+    import asyncio
+
+    ad = _exec()
+    with pytest.raises(RuntimeError, match="dry-run"):
+        asyncio.run(ad.cancel_open_orders())
+    with pytest.raises(RuntimeError, match="dry-run"):
+        asyncio.run(ad.fetch_positions_body())
+
+
 def test_dry_run_network_methods_do_not_connect() -> None:
     ad = _exec()
     import asyncio

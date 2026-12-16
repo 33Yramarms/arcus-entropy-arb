@@ -1,7 +1,9 @@
 """Hyperliquid Testnet execution adapter (Sprint 5B). EIP-712 agent-wallet L1 signing (eth-account + msgpack).
 
 Hosts (official SDK / gitbook, verified 2026-12-02): REST ``https://api.hyperliquid-testnet.xyz``,
-WS ``wss://api.hyperliquid-testnet.xyz/ws``. Mainnet ``api.hyperliquid.xyz`` is hard-denied.
+WS ``wss://api.hyperliquid-testnet.xyz/ws``. The adapter class stays on that testnet guard.
+A signed Entropy mainnet request is a separate function and is refused unless the guard is mainnet
+and the URL passes ``check_entropy_pilot_exchange``.
 
 L1 actions are signed as recommended by official signing.md: msgpack the action (field order matters),
 append the nonce, hash, then EIP-712 ``Agent`` with domain Exchange / version 1 / chainId 1337 /
@@ -24,9 +26,9 @@ from eth_utils import keccak
 
 from trader_core.clock import Clock
 from trader_core.dec import ZERO, loads as dec_loads
-from trader_core.exec_base import (MAINNET_ENV, MAINNET_PUBLIC_MARKET_DATA_HOSTS, BusinessRejectError,
-                                   DeadManAck, EnvironmentGuard, ExecutionError, QueryResult, VenueBalance,
-                                   VenuePosition, make_error)
+from trader_core.exec_base import (MAINNET_ENV, MAINNET_PUBLIC_MARKET_DATA_HOSTS,
+                                   BusinessRejectError, DeadManAck, EnvironmentGuard, EnvironmentViolation,
+                                   ExecutionError, QueryResult, VenueBalance, VenuePosition, make_error)
 from trader_core.hl_format import conservative_price_rounding, format_price, format_size, to_wire
 from trader_core.models import Side, VenueId
 from trader_core.oms import EventKind, ExchangeEvent, FillReport, OrderSnapshot, OrderStatus, TimeInForce, VenueOrderState
@@ -82,6 +84,70 @@ def sign_l1_action(secret_hex: str, action: Mapping[str, Any], nonce: int, *,
     return {"r": "0x" + int(signed.r).to_bytes(32, "big").hex(),
             "s": "0x" + int(signed.s).to_bytes(32, "big").hex(),
             "v": int(signed.v)}
+
+
+def sign_entropy_mainnet_l1(secret_hex: str, action: Mapping[str, Any], nonce: int) -> dict[str, Any]:
+    """EIP-712 L1 signature for Entropy mainnet (source ``a``). No socket and no host choice.
+
+    :func:`sign_l1_action` stays the testnet signer and still refuses ``is_mainnet=True``.
+    """
+    if not isinstance(secret_hex, str) or not secret_hex.strip():
+        raise BusinessRejectError(VenueId.HYPERLIQUID, "entropy secret is missing")
+    if not isinstance(nonce, int) or isinstance(nonce, bool):
+        raise BusinessRejectError(VenueId.HYPERLIQUID, "nonce is not an int")
+    secret = secret_hex if secret_hex.startswith("0x") else "0x" + secret_hex
+    digest = action_hash(action, nonce)
+    typed = {
+        "types": {
+            "EIP712Domain": [
+                {"name": "name", "type": "string"},
+                {"name": "version", "type": "string"},
+                {"name": "chainId", "type": "uint256"},
+                {"name": "verifyingContract", "type": "address"},
+            ],
+            "Agent": [
+                {"name": "source", "type": "string"},
+                {"name": "connectionId", "type": "bytes32"},
+            ],
+        },
+        "primaryType": "Agent",
+        "domain": {"name": "Exchange", "version": "1", "chainId": 1337, "verifyingContract": ZERO_ADDRESS},
+        "message": {"source": "a", "connectionId": digest},
+    }
+    try:
+        encoded = encode_typed_data(full_message=typed)
+        signed = Account.from_key(secret).sign_message(encoded)
+    except Exception:
+        raise BusinessRejectError(VenueId.HYPERLIQUID, "entropy secret rejected") from None
+    return {"r": "0x" + int(signed.r).to_bytes(32, "big").hex(),
+            "s": "0x" + int(signed.s).to_bytes(32, "big").hex(),
+            "v": int(signed.v)}
+
+
+def post_entropy_mainnet(guard: EnvironmentGuard, secret_hex: str, action: Mapping[str, Any], nonce: int, *,
+                         timeout_s: int = REQUEST_TIMEOUT_S, opener: Any = None) -> Any:
+    """POST one signed Entropy mainnet request. A testnet guard never reaches the socket."""
+    if not guard.is_mainnet:
+        raise EnvironmentViolation("entropy mainnet post requires mainnet mode")
+    target = "https://" + _PUBLIC_INFO_HOST + "/exchange"
+    guard.check_entropy_pilot_exchange(target)
+    signature = sign_entropy_mainnet_l1(secret_hex, action, nonce)
+    payload = {"action": dict(action), "nonce": nonce, "signature": signature}
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+    send = urlopen if opener is None else opener
+    req = Request(
+        target, data=json.dumps(payload).encode("utf-8"), method="POST",
+        headers={"User-Agent": "trader-core-entropy-pilot", "Content-Type": "application/json"})
+    try:
+        with send(req, timeout=timeout_s) as resp:  # noqa: S310 — pilot exchange host already checked
+            raw = resp.read()
+    except HTTPError as exc:
+        raise BusinessRejectError(VenueId.HYPERLIQUID, f"exchange http {exc.code}") from None
+    data = dec_loads(raw) if raw else {}
+    if not isinstance(data, dict) or data.get("status") != "ok":
+        raise BusinessRejectError(VenueId.HYPERLIQUID, "exchange rejected the request")
+    return data
 
 
 class HyperliquidExecution:
@@ -503,4 +569,4 @@ def fetch_public_mainnet_info(info_type: str, *, user: str = "", dex: str | None
 
 __all__ = ["TESTNET_REST", "TESTNET_WS", "HyperliquidExecution", "action_hash", "fetch_all_mids",
            "fetch_info_read", "fetch_perp_meta", "fetch_public_mainnet_info", "fetch_user_role",
-           "sign_l1_action"]
+           "post_entropy_mainnet", "sign_entropy_mainnet_l1", "sign_l1_action"]

@@ -57,7 +57,9 @@ def test_src_is_scanned() -> None:
             # Phase 19: testnet URL guard and per-venue verification records (no network import)
             "testnet_verifier.py",
             # Phase 20: offline live-admission gate (no network, no order path)
-            "live_readiness.py"} <= names
+            "live_readiness.py",
+            # Phase 20c: read-only exposure and daily-loss parser (no network)
+            "pilot_reconciliation.py"} <= names
 
 
 def test_no_float_anywhere_in_src() -> None:
@@ -175,7 +177,7 @@ def test_runtime_decimal_guards_refuse_float() -> None:
 PURE_MODULES = {"models.py", "evaluator.py", "risk.py", "registry.py", "registry_sync.py", "market_universe.py",
                 "canonical_mapping.py", "universe_scanner.py", "opportunity_ranker.py",
                 "capital_allocator.py", "multi_asset_paper.py", "risk_state_machine.py",
-                "testnet_verifier.py", "live_readiness.py",
+                "testnet_verifier.py", "live_readiness.py", "pilot_reconciliation.py",
                 "hl_format.py", "presets.py",
                 "aggregator.py", "dec.py", "clock.py", "instruments.py",
                 # Sprint 4B: execution stack is Sans-I/O too (no network, no file I/O, no storage import)

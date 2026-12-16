@@ -11,6 +11,7 @@ from decimal import Decimal
 from typing import Any, Mapping
 
 from trader_core.dec import D, dstr
+from trader_core.pilot_reconciliation import inspect_reconciliation
 
 ENABLE_LIVE_TRADING = False
 GO = "GO"
@@ -177,9 +178,13 @@ def _gate_cost(phase15: Mapping[str, Any] | None, pair: str, underlying: str) ->
     return passed, blockers
 
 
-def _gate_risk(phase18: Mapping[str, Any] | None, venues: tuple[str, ...]) -> tuple[list[str], list[dict[str, str]]]:
+def _gate_risk(phase18: Mapping[str, Any] | None, venues: tuple[str, ...],
+               view: Mapping[str, Any] | None = None) -> tuple[list[str], list[dict[str, str]]]:
     if phase18 is None:
-        return [], [_block(GATE_RISK, "SNAPSHOT_MISSING", "phase18")]
+        blockers = [_block(GATE_RISK, "SNAPSHOT_MISSING", "phase18")]
+        if view is not None and view.get("stale") is True:
+            blockers.append(_block(GATE_RISK, "RECONCILIATION_STALE", str(view.get("reason") or "stale")))
+        return [], blockers
     passed: list[str] = []
     blockers: list[dict[str, str]] = []
     switch = phase18.get("enable_live_trading")
@@ -189,7 +194,11 @@ def _gate_risk(phase18: Mapping[str, Any] | None, venues: tuple[str, ...]) -> tu
         blockers.append(_block(GATE_RISK, "LIVE_TRADING_UNVERIFIED", "ENABLE_LIVE_TRADING is not an explicit bool"))
     else:
         passed.append("ENABLE_LIVE_TRADING observed true in the snapshot")
-    if phase18.get("is_simulated") is True or phase18.get("mode") == "RISK_SIM":
+    if view is not None and view.get("stale") is True:
+        blockers.append(_block(GATE_RISK, "RECONCILIATION_STALE", str(view.get("reason") or "stale")))
+    if view is not None and view.get("clears_posture") is True:
+        passed.append("read-only reconciliation venues NORMAL")
+    elif phase18.get("is_simulated") is True or phase18.get("mode") == "RISK_SIM":
         blockers.append(_block(GATE_RISK, "RISK_POSTURE_NOT_LIVE", "phase 18 snapshot is a fault-injection sim"))
     else:
         states = phase18.get("venue_states")
@@ -207,6 +216,8 @@ def _gate_risk(phase18: Mapping[str, Any] | None, venues: tuple[str, ...]) -> tu
                     passed.append(f"{venue} NORMAL")
                 else:
                     blockers.append(_block(GATE_RISK, "RISK_NOT_NORMAL", f"{venue}={state}"))
+    if view is not None and view.get("unverified") is True and view.get("clears_posture") is not True:
+        blockers.append(_block(GATE_RISK, "RECONCILIATION_UNVERIFIED", str(view.get("reason") or "unverified")))
     return passed, blockers
 
 
@@ -293,19 +304,33 @@ def evaluate(
         total_exposure_usd: object = None,
         daily_loss_usd: object = None,
         cap_overrides: Mapping[str, Any] | None = None,
+        reconciliation: Mapping[str, Any] | None = None,
+        now_ms: int | None = None,
 ) -> dict[str, Any]:
     """Return a GO / NO_GO record. Missing snapshots are blockers, never an implicit pass.
 
     ``cap_overrides`` cannot loosen the built-in pilot caps. A larger requested cap is
     ``PILOT_LIMIT_OVERRIDE`` and the built-in ceiling is still what the proposal is judged against.
     This function does not assign ``ENABLE_LIVE_TRADING``.
+
+    When ``reconciliation`` is present, its figures replace the exposure and daily-loss arguments.
+    A stale, simulated, or incomplete snapshot does not supply a number, so Gate 5 stays unverified.
     """
     if ENABLE_LIVE_TRADING is not False:
         raise RuntimeError("ENABLE_LIVE_TRADING must stay false")
     venues = PAIR_VENUES.get(pair, ())
+    view = None
+    if reconciliation is not None:
+        view = inspect_reconciliation(reconciliation, now_ms=now_ms, venues=venues)
+        if view["apply_figures"]:
+            total_exposure_usd = view["exposure"]
+            daily_loss_usd = view["loss"]
+        else:
+            total_exposure_usd = None
+            daily_loss_usd = None
     contract_ok, contract_bad = _gate_contract(phase13, pair, underlying)
     cost_ok, cost_bad = _gate_cost(phase15, pair, underlying)
-    risk_ok, risk_bad = _gate_risk(phase18, venues)
+    risk_ok, risk_bad = _gate_risk(phase18, venues, view)
     testnet_ok, testnet_bad = _gate_testnet(phase19, venues)
     if notional_usd is None and isinstance(phase15, Mapping):
         notional_usd = phase15.get("notional_usd")
@@ -358,12 +383,20 @@ def evaluate(
         },
         "gates": gates,
         "blockers": blockers,
+        "reconciliation": {
+            "present": reconciliation is not None,
+            "applied": bool(view and view.get("apply_figures")),
+            "fresh": bool(view and view.get("fresh")),
+            "risk_posture": None if view is None else view.get("risk_posture"),
+            "reason": "" if view is None else str(view.get("reason") or ""),
+        },
     }
 
 
 def render_text(report: Mapping[str, Any]) -> str:
     decision = "GO" if report.get("decision") == GO else "NO-GO"
     target = report.get("target") if isinstance(report.get("target"), Mapping) else {}
+    recon = report.get("reconciliation") if isinstance(report.get("reconciliation"), Mapping) else {}
     lines = [
         "phase20 live readiness  decision={decision}  orders_sent=false  mainnet=false"
         "  live_switch_locked=true  observed_enable_live_trading={observed}".format(
@@ -375,6 +408,9 @@ def render_text(report: Mapping[str, Any]) -> str:
             exposure=target.get("total_exposure_usd") or "(unverified)",
             loss=target.get("daily_loss_usd") or "(unverified)"),
         "caps: notional<=50  exposure<=100  daily_loss<=20",
+        "reconciliation: present={present}  fresh={fresh}  applied={applied}  posture={posture}".format(
+            present=str(recon.get("present")).lower(), fresh=str(recon.get("fresh")).lower(),
+            applied=str(recon.get("applied")).lower(), posture=recon.get("risk_posture") or "-"),
         "",
         f"{'gate':<32} {'status':<6} passed / blockers",
     ]

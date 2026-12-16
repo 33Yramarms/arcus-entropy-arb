@@ -8,6 +8,11 @@ import trader_core.risk_state_machine as risk
 from trader_core.live_readiness import (
     ENABLE_LIVE_TRADING, GO, NO_GO, evaluate, select_target,
 )
+from trader_core.pilot_reconciliation import (
+    RECONCILIATION_MAX_AGE_MS, build_snapshot, parse_arcus_venue, parse_entropy_venue,
+)
+
+NOW_MS = 1_765_749_600_000
 
 
 def _codes(report: dict) -> list[str]:
@@ -185,3 +190,101 @@ def test_select_target_uses_the_ranker_candidate() -> None:
     _phase13, phase15, _phase18, _phase19 = _green()
     assert select_target(phase15, None) == ("arcus_entropy", "NVDA")
     assert select_target(None, None) is None
+
+
+def _sim_phase18() -> dict:
+    return {
+        "is_simulated": True, "mode": "RISK_SIM", "enable_live_trading": False,
+        "global_state": "NORMAL", "venue_states": {"arcus": "NORMAL", "entropy": "NORMAL"},
+    }
+
+
+def _flat_arcus() -> dict:
+    return parse_arcus_venue(
+        {"positions": {}, "total": 0}, {"fills": [], "total": 0}, now_ms=NOW_MS, markets_ok=True)
+
+
+def _flat_entropy(core: dict | None = None) -> dict:
+    book = core or {"marginSummary": {"totalNtlPos": "0"}, "assetPositions": []}
+    hip3 = {"marginSummary": {"totalNtlPos": "0"}, "assetPositions": []}
+    portfolio = [["perpDay", {"pnlHistory": [[NOW_MS, "0"]]}]]
+    return parse_entropy_venue(book, hip3, portfolio, now_ms=NOW_MS, mids_ok=True)
+
+
+def _fresh_recon(core: dict | None = None) -> dict:
+    return build_snapshot(_flat_arcus(), _flat_entropy(core), now_ms=NOW_MS)
+
+
+def test_fresh_reconciliation_clears_posture_and_passes_gate5_while_the_switch_stays_off() -> None:
+    phase13, phase15, _phase18, phase19 = _green()
+    report = evaluate(
+        phase13, phase15, _sim_phase18(), phase19,
+        pair="arcus_entropy", underlying="NVDA", notional_usd=Decimal(10),
+        total_exposure_usd=Decimal(0), daily_loss_usd=Decimal(0),
+        reconciliation=_fresh_recon(), now_ms=NOW_MS)
+    assert report["decision"] == NO_GO
+    assert _codes(report) == ["LIVE_TRADING_DISABLED"]
+    assert report["enable_live_trading"] is False
+    assert report["reconciliation"]["applied"] is True
+    assert report["reconciliation"]["risk_posture"] == "NORMAL"
+    assert report["target"]["total_exposure_usd"] == "0"
+    assert report["target"]["daily_loss_usd"] == "0"
+    gate3, gate5 = report["gates"][2], report["gates"][4]
+    assert gate3["status"] == "FAIL"
+    assert [item["code"] for item in gate3["blockers"]] == ["LIVE_TRADING_DISABLED"]
+    assert gate5["status"] == "PASS"
+    assert ENABLE_LIVE_TRADING is False
+
+
+def test_reconciliation_error_and_stale_snapshot_do_not_supply_figures() -> None:
+    phase13, phase15, _phase18, phase19 = _green()
+    broken = build_snapshot(
+        parse_arcus_venue(None, None, now_ms=NOW_MS, markets_ok=True, error="HTTPError"),
+        _flat_entropy(), now_ms=NOW_MS)
+    failed = evaluate(
+        phase13, phase15, _sim_phase18(), phase19,
+        pair="arcus_entropy", underlying="NVDA", notional_usd=Decimal(10),
+        total_exposure_usd=Decimal(1), daily_loss_usd=Decimal(1),
+        reconciliation=broken, now_ms=NOW_MS)
+    assert "RECONCILIATION_UNVERIFIED" in _codes(failed)
+    assert "RISK_POSTURE_NOT_LIVE" in _codes(failed)
+    assert "PILOT_EXPOSURE_UNVERIFIED" in _codes(failed)
+    assert "PILOT_DAILY_LOSS_UNVERIFIED" in _codes(failed)
+    assert failed["target"]["total_exposure_usd"] is None
+    stale_doc = _fresh_recon()
+    stale_doc["collected_at_ms"] = NOW_MS - RECONCILIATION_MAX_AGE_MS - 1
+    stale = evaluate(
+        phase13, phase15, _sim_phase18(), phase19,
+        pair="arcus_entropy", underlying="NVDA", notional_usd=Decimal(10),
+        total_exposure_usd=Decimal(1), daily_loss_usd=Decimal(1),
+        reconciliation=stale_doc, now_ms=NOW_MS)
+    assert "RECONCILIATION_STALE" in _codes(stale)
+    assert "RISK_POSTURE_NOT_LIVE" in _codes(stale)
+    assert "PILOT_EXPOSURE_UNVERIFIED" in _codes(stale)
+    assert stale["reconciliation"]["applied"] is False
+    simulated = dict(_fresh_recon())
+    simulated["is_simulated"] = True
+    pretend = evaluate(
+        phase13, phase15, _sim_phase18(), phase19,
+        pair="arcus_entropy", underlying="NVDA", notional_usd=Decimal(10),
+        reconciliation=simulated, now_ms=NOW_MS)
+    assert "RECONCILIATION_UNVERIFIED" in _codes(pretend)
+    assert "RISK_POSTURE_NOT_LIVE" in _codes(pretend)
+
+
+def test_reconciliation_over_the_cap_blocks_gate5_only() -> None:
+    phase13, phase15, _phase18, phase19 = _green()
+    core = {"marginSummary": {"totalNtlPos": "101"}, "assetPositions": [
+        {"position": {"szi": "1", "positionValue": "101"}},
+    ]}
+    report = evaluate(
+        phase13, phase15, _sim_phase18(), phase19,
+        pair="arcus_entropy", underlying="NVDA", notional_usd=Decimal(10),
+        reconciliation=_fresh_recon(core), now_ms=NOW_MS)
+    assert report["decision"] == NO_GO
+    assert "PILOT_EXPOSURE_EXCEEDED" in _codes(report)
+    assert "LIVE_TRADING_DISABLED" in _codes(report)
+    assert "RISK_POSTURE_NOT_LIVE" not in _codes(report)
+    assert report["target"]["total_exposure_usd"] == "101"
+    assert report["enable_live_trading"] is False
+    assert ENABLE_LIVE_TRADING is False

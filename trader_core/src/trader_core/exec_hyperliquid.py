@@ -408,5 +408,42 @@ def fetch_perp_meta(guard: EnvironmentGuard, rest_url: str = TESTNET_REST, *,
     return index, decimals
 
 
+_READ_INFO_TYPES = frozenset({"clearinghouseState", "portfolio"})
+
+
+def fetch_info_read(guard: EnvironmentGuard, info_type: str, user: str, rest_url: str = TESTNET_REST, *,
+                    dex: str | None = None, timeout_s: int = 10) -> Any:
+    """Unauthenticated POST of a read-only ``/info`` account query. Testnet host only.
+
+    ``clearinghouseState`` and ``portfolio`` are the only accepted types. ``dex``, when set,
+    may only be the HIP-3 book ``io``. This function does not sign and does not trade.
+    """
+    from urllib.request import Request, urlopen
+    if info_type not in _READ_INFO_TYPES:
+        raise BusinessRejectError(VenueId.HYPERLIQUID, "info type is not a read-only account query")
+    if dex not in (None, "io"):
+        raise BusinessRejectError(VenueId.HYPERLIQUID, "dex is not the read-only HIP-3 book")
+    if not str(user or "").strip():
+        raise BusinessRejectError(VenueId.HYPERLIQUID, "user is required")
+    guard.check_endpoint(VenueId.HYPERLIQUID, rest_url)
+    target = rest_url.rstrip("/") + "/info"
+    payload_obj: dict[str, str] = {"type": info_type, "user": user}
+    if dex is not None:
+        payload_obj["dex"] = dex
+    payload = json.dumps(payload_obj).encode("utf-8")
+    req = Request(target, data=payload, method="POST",
+                  headers={"User-Agent": "trader-core-testnet-smoke", "Content-Type": "application/json"})
+    with urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 — host already EnvironmentGuard-checked
+        raw = resp.read()
+    data = dec_loads(raw) if raw else None
+    if info_type == "portfolio":
+        if not isinstance(data, list):
+            raise BusinessRejectError(VenueId.HYPERLIQUID, "portfolio did not return a list")
+        return data
+    if not isinstance(data, dict):
+        raise BusinessRejectError(VenueId.HYPERLIQUID, "clearinghouseState did not return an object")
+    return data
+
+
 __all__ = ["TESTNET_REST", "TESTNET_WS", "HyperliquidExecution", "action_hash", "fetch_all_mids",
-           "fetch_perp_meta", "fetch_user_role", "sign_l1_action"]
+           "fetch_info_read", "fetch_perp_meta", "fetch_user_role", "sign_l1_action"]

@@ -495,3 +495,25 @@ def test_mainnet_live_script_reads_credentials_only_from_the_environment() -> No
     assert "LocalHttpLighterSigner" in text and "OfficialLighterSigner" not in text   # keys stay in the Go signer
     live = (ROOT / "src" / "trader_core" / "live_mainnet.py").read_text()
     assert "Q_USD_MAX = Decimal(30)" in live and "MAX_CYCLES_MAX = 3" in live and "DURATION_S_MAX = 600" in live
+
+
+def test_public_entropy_info_never_loads_a_mainnet_secret() -> None:
+    """The Phase 20d public read posts to /info only and never opens a mainnet env or a key."""
+    adapter = ROOT / "src" / "trader_core" / "exec_hyperliquid.py"
+    script = ROOT / "scripts" / "run_pilot_reconciliation.py"
+    tree = ast.parse(adapter.read_text())
+    fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+              and node.name == "fetch_public_mainnet_info")
+    names = _names(fn)
+    assert "check_market_data_endpoint" in names
+    assert "check_endpoint" not in names
+    assert "sign_l1_action" not in names
+    segment = "\n".join(adapter.read_text().splitlines()[fn.lineno - 1:fn.end_lineno])
+    lowered = segment.lower()
+    assert ".env.mainnet" not in lowered
+    assert "private_key" not in lowered and "private key" not in lowered
+    assert "/exchange" not in segment
+    script_text = script.read_text().lower()
+    assert ".env.mainnet" not in script_text
+    assert "fetch_public_mainnet_info" in script_text
+    assert 'default_env = root / ".env"' in script_text

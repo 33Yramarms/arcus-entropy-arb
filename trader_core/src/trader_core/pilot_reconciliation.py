@@ -29,6 +29,9 @@ DAY_MS = 86_400_000
 SKEW_MS = 60_000
 MICROS_MIN = 100_000_000_000_000
 VENUES = ("arcus", "entropy")
+INFO_SOURCE_TESTNET = "testnet"
+INFO_SOURCE_MAINNET_PUBLIC = "mainnet_public_readonly"
+_INFO_SOURCES = frozenset({INFO_SOURCE_TESTNET, INFO_SOURCE_MAINNET_PUBLIC})
 
 
 def _dec(value: object) -> Decimal | None:
@@ -215,40 +218,55 @@ def _perp_day_loss(portfolio: object, now_ms: int) -> Decimal | None:
 
 def parse_entropy_venue(core: object, hip3: object, portfolio: object, *, now_ms: int,
                         mids_ok: bool, core_error: str | None = None,
-                        hip3_error: str | None = None, portfolio_error: str | None = None) -> dict[str, Any]:
-    """Entropy exposure is the core book plus the HIP-3 ``io`` book. Daily loss is the ``perpDay`` pnl.
+                        hip3_error: str | None = None, portfolio_error: str | None = None,
+                        info_source: str = INFO_SOURCE_TESTNET) -> dict[str, Any]:
+    """Entropy exposure and ``perpDay`` loss.
 
-    A failed HIP-3 read does not contribute zero. The venue stays unverified.
+    The testnet source is the core book plus the HIP-3 ``io`` book. The public mainnet
+    source is the ``io`` book alone; a missing core read is not filled with zero.
+    A failed read leaves the venue unverified.
     """
+    source = info_source if info_source in _INFO_SOURCES else ""
+    public_io = source == INFO_SOURCE_MAINNET_PUBLIC
     probes = {
         "all_mids": NORMAL if mids_ok else DEGRADED,
-        "clearinghouse": DEGRADED if core_error else NORMAL,
         "hip3_io": DEGRADED if hip3_error else NORMAL,
         "portfolio": DEGRADED if portfolio_error else NORMAL,
     }
-    if core_error:
-        return _blank(core_error, probes)
+    if not public_io:
+        probes["clearinghouse"] = DEGRADED if core_error else NORMAL
+
+    def _finish(row: dict[str, Any]) -> dict[str, Any]:
+        row["info_source"] = source or UNVERIFIED
+        return row
+
+    if not source:
+        return _finish(_blank("info_source", probes))
     if hip3_error:
-        return _blank("hip3_io_unavailable", probes)
+        return _finish(_blank("hip3_io_unavailable", probes))
     if portfolio_error:
-        return _blank(portfolio_error, probes)
+        return _finish(_blank(portfolio_error, probes))
+    if not public_io and core_error:
+        return _finish(_blank(core_error, probes))
     if not mids_ok:
-        return _blank("all_mids_probe_failed", probes)
+        return _finish(_blank("all_mids_probe_failed", probes))
     if not isinstance(now_ms, int) or isinstance(now_ms, bool) or now_ms < 0:
-        return _blank("clock", probes)
-    core_exposure = _clearinghouse_exposure(core)
+        return _finish(_blank("clock", probes))
     hip3_exposure = _clearinghouse_exposure(hip3)
     loss = _perp_day_loss(portfolio, now_ms)
-    if core_exposure is None:
-        probes["clearinghouse"] = DEGRADED
-        return _blank("clearinghouse_field_missing", probes)
     if hip3_exposure is None:
         probes["hip3_io"] = DEGRADED
-        return _blank("hip3_field_missing", probes)
+        return _finish(_blank("hip3_field_missing", probes))
     if loss is None:
         probes["portfolio"] = DEGRADED
-        return _blank("perp_day_pnl_missing", probes)
-    return _ready(core_exposure + hip3_exposure, loss, probes, "clearinghouse_total_ntl_plus_perp_day")
+        return _finish(_blank("perp_day_pnl_missing", probes))
+    if public_io:
+        return _finish(_ready(hip3_exposure, loss, probes, "hip3_io_total_ntl_plus_perp_day"))
+    core_exposure = _clearinghouse_exposure(core)
+    if core_exposure is None:
+        probes["clearinghouse"] = DEGRADED
+        return _finish(_blank("clearinghouse_field_missing", probes))
+    return _finish(_ready(core_exposure + hip3_exposure, loss, probes, "clearinghouse_total_ntl_plus_perp_day"))
 
 
 def build_snapshot(arcus: Mapping[str, Any], entropy: Mapping[str, Any], *, now_ms: int) -> dict[str, Any]:
@@ -256,7 +274,9 @@ def build_snapshot(arcus: Mapping[str, Any], entropy: Mapping[str, Any], *, now_
     if ENABLE_LIVE_TRADING is not False:
         raise RuntimeError("ENABLE_LIVE_TRADING must stay false")
     venues = {"arcus": dict(arcus), "entropy": dict(entropy)}
-    ready = all(
+    source = entropy.get("info_source")
+    known_source = source in _INFO_SOURCES
+    ready = known_source and all(
         row.get("venue_health") == NORMAL
         and row.get("exposure_status") == VERIFIED
         and row.get("daily_loss_status") == VERIFIED
@@ -283,6 +303,7 @@ def build_snapshot(arcus: Mapping[str, Any], entropy: Mapping[str, Any], *, now_
         "orders_sent": False,
         "mainnet": False,
         "read_only": True,
+        "entropy_info_source": source if known_source else UNVERIFIED,
         "collected_at_ms": now_ms,
         "collected_at": utc_iso(now_ms),
         "max_age_ms": RECONCILIATION_MAX_AGE_MS,
@@ -376,8 +397,9 @@ def render_text(snapshot: Mapping[str, Any]) -> str:
         "phase20 reconciliation  mode={mode}  is_simulated={sim}  orders_sent=false  mainnet=false"
         "  enable_live_trading=false".format(
             mode=snapshot.get("mode"), sim=str(snapshot.get("is_simulated")).lower()),
-        "collected_at={stamp}  risk_posture={posture}".format(
-            stamp=snapshot.get("collected_at"), posture=snapshot.get("risk_posture")),
+        "collected_at={stamp}  risk_posture={posture}  entropy_info_source={source}".format(
+            stamp=snapshot.get("collected_at"), posture=snapshot.get("risk_posture"),
+            source=snapshot.get("entropy_info_source") or "(unverified)"),
         "exposure={exposure}  status={status}  daily_loss={loss}  status={loss_status}".format(
             exposure=exposure if exposure not in (None, "") else "(unverified)",
             status=snapshot.get("exposure_status"),

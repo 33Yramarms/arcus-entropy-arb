@@ -24,8 +24,9 @@ from eth_utils import keccak
 
 from trader_core.clock import Clock
 from trader_core.dec import ZERO, loads as dec_loads
-from trader_core.exec_base import (BusinessRejectError, DeadManAck, EnvironmentGuard, ExecutionError,
-                                   QueryResult, VenueBalance, VenuePosition, make_error)
+from trader_core.exec_base import (MAINNET_ENV, MAINNET_PUBLIC_MARKET_DATA_HOSTS, BusinessRejectError,
+                                   DeadManAck, EnvironmentGuard, ExecutionError, QueryResult, VenueBalance,
+                                   VenuePosition, make_error)
 from trader_core.hl_format import conservative_price_rounding, format_price, format_size, to_wire
 from trader_core.models import Side, VenueId
 from trader_core.oms import EventKind, ExchangeEvent, FillReport, OrderSnapshot, OrderStatus, TimeInForce, VenueOrderState
@@ -445,5 +446,61 @@ def fetch_info_read(guard: EnvironmentGuard, info_type: str, user: str, rest_url
     return data
 
 
+_PUBLIC_INFO_HOST = "api.hyperliquid.xyz"
+_PUBLIC_INFO_TYPES = frozenset({"allMids", "clearinghouseState", "portfolio"})
+
+
+def _public_address(value: str) -> str:
+    text = str(value or "").strip().lower()
+    if len(text) == 42 and text.startswith("0x") and all(ch in "0123456789abcdef" for ch in text[2:]):
+        return text
+    return ""
+
+
+def fetch_public_mainnet_info(info_type: str, *, user: str = "", dex: str | None = None,
+                              timeout_s: int = 10) -> Any:
+    """Unsigned POST to the public Hyperliquid mainnet ``/info`` host.
+
+    Accepted queries are ``allMids`` for the ``io`` book, ``clearinghouseState`` with
+    ``dex="io"``, and ``portfolio`` for the supplied public address. The URL is not a
+    parameter. This function does not read credentials and does not trade.
+    """
+    from urllib.request import Request, urlopen
+    if info_type not in _PUBLIC_INFO_TYPES:
+        raise BusinessRejectError(VenueId.HYPERLIQUID, "info type is not a public read")
+    payload: dict[str, str] = {"type": info_type}
+    if info_type == "allMids":
+        if user or dex not in (None, "io"):
+            raise BusinessRejectError(VenueId.HYPERLIQUID, "allMids public read takes no account")
+        payload["dex"] = "io"
+    elif info_type == "clearinghouseState":
+        if dex != "io" or not _public_address(user):
+            raise BusinessRejectError(VenueId.HYPERLIQUID, "clearinghouseState public read is dex io only")
+        payload["user"] = _public_address(user)
+        payload["dex"] = "io"
+    else:
+        if dex is not None or not _public_address(user):
+            raise BusinessRejectError(VenueId.HYPERLIQUID, "portfolio public read needs a public address")
+        payload["user"] = _public_address(user)
+    if _PUBLIC_INFO_HOST not in MAINNET_PUBLIC_MARKET_DATA_HOSTS:
+        raise BusinessRejectError(VenueId.HYPERLIQUID, "public info host is not an allowed market-data host")
+    target = "https://" + _PUBLIC_INFO_HOST + "/info"
+    guard = EnvironmentGuard(MAINNET_ENV)
+    guard.check_market_data_endpoint(target)
+    req = Request(target, data=json.dumps(payload).encode("utf-8"), method="POST",
+                  headers={"User-Agent": "trader-core-public-info", "Content-Type": "application/json"})
+    with urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 — market-data host already checked
+        raw = resp.read()
+    data = dec_loads(raw) if raw else None
+    if info_type == "portfolio":
+        if not isinstance(data, list):
+            raise BusinessRejectError(VenueId.HYPERLIQUID, "portfolio did not return a list")
+        return data
+    if not isinstance(data, dict):
+        raise BusinessRejectError(VenueId.HYPERLIQUID, "public info did not return an object")
+    return data
+
+
 __all__ = ["TESTNET_REST", "TESTNET_WS", "HyperliquidExecution", "action_hash", "fetch_all_mids",
-           "fetch_info_read", "fetch_perp_meta", "fetch_user_role", "sign_l1_action"]
+           "fetch_info_read", "fetch_perp_meta", "fetch_public_mainnet_info", "fetch_user_role",
+           "sign_l1_action"]

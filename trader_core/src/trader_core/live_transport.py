@@ -43,6 +43,7 @@ import logging
 import random
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
+from urllib.parse import quote as url_quote
 
 import aiohttp
 import websockets
@@ -421,14 +422,14 @@ class SpecBodies:
     lighter_order_book_details: Any
 
 
-async def _get_json(session: aiohttp.ClientSession, url: str) -> Any:
-    async with session.get(url, timeout=aiohttp.ClientTimeout(total=REST_TIMEOUT_S)) as r:
+async def _get_json(session: aiohttp.ClientSession, url: str, timeout_s: int = REST_TIMEOUT_S) -> Any:
+    async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout_s)) as r:
         r.raise_for_status()
         return loads(await r.read())
 
 
-async def _hl_info(session: aiohttp.ClientSession, body: dict[str, Any]) -> Any:
-    async with session.post(HL_INFO, json=body, timeout=aiohttp.ClientTimeout(total=REST_TIMEOUT_S)) as r:
+async def _hl_info(session: aiohttp.ClientSession, body: dict[str, Any], timeout_s: int = REST_TIMEOUT_S) -> Any:
+    async with session.post(HL_INFO, json=body, timeout=aiohttp.ClientTimeout(total=timeout_s)) as r:
         r.raise_for_status()
         return loads(await r.read())
 
@@ -453,6 +454,197 @@ async def fetch_spec_bodies(clock: Clock, hl_dexes: tuple[str, ...] = ("", "io")
     return SpecBodies(clock.now_ms(), arcus, dict(zip(hl_dexes, metas)), spot, lighter)
 
 
-__all__ = ["ARCUS_WS", "HL_WS", "KRAKEN_REST", "LIGHTER_WS", "Backoff", "LiveTransport", "PegPoller", "ReconnectRequested",
-           "RestReconcile", "SessionStats", "SpecBodies", "VenueSession", "fetch_spec_bodies", "hl_l2book_fetcher",
+# Entropy is the Hyperliquid HIP-3 perp dex ``io`` (perpDexs fullName EntropyIO). Same dex ``fetch_spec_bodies`` requests.
+ENTROPY_DEX = "io"
+UNIVERSE_TIMEOUT_S = 60
+_UNIVERSE_INFO_TYPES = frozenset({"metaAndAssetCtxs", "spotMeta", "perpDexs"})
+
+
+@dataclass(frozen=True)
+class IsolatedBody:
+    """One public read. ``error`` is set when that call failed; the other calls are unaffected."""
+    source_url: str
+    body: Any | None
+    error: str | None
+
+
+@dataclass(frozen=True)
+class MarketUniverseBodies:
+    """Phase 12: Arcus /v1/markets, Entropy dex io meta, spotMeta, perpDexs, Lighter orderBookDetails."""
+    fetched_ms: int
+    arcus: IsolatedBody
+    entropy_meta: IsolatedBody
+    entropy_spot_meta: IsolatedBody
+    entropy_perp_dexs: IsolatedBody
+    lighter: IsolatedBody
+
+
+def _info_source(body: dict[str, Any]) -> str:
+    return f"POST {HL_INFO} {json.dumps(body, separators=(',', ':'))}"
+
+
+def _error_text(exc: Exception) -> str:
+    text = " ".join(f"{type(exc).__name__}: {exc}".split())
+    return text if len(text) <= 500 else text[:500] + "..."
+
+
+async def _isolated(source_url: str, call: Callable[[], Awaitable[Any]]) -> IsolatedBody:
+    try:
+        return IsolatedBody(source_url, await call(), None)
+    except Exception as exc:
+        return IsolatedBody(source_url, None, _error_text(exc))
+
+
+async def fetch_market_universe_bodies(clock: Clock) -> MarketUniverseBodies:
+    """Concurrent unauthenticated reads of the three public market lists.
+
+    Arcus ``GET /v1/markets``, Lighter ``GET /orderBookDetails`` (no filter, so perps and spot), and
+    Hyperliquid ``info`` for Entropy dex ``io`` (``metaAndAssetCtxs``), ``spotMeta`` (collateral token
+    name) and ``perpDexs`` (dex full name). A failed call is recorded on that body and does not cancel
+    the others. No credentials and no order entry.
+    """
+    arcus_url = f"{ARCUS_REST}/v1/markets"
+    lighter_url = f"{LIGHTER_REST}/orderBookDetails"
+    meta_body = {"type": "metaAndAssetCtxs", "dex": ENTROPY_DEX}
+    spot_body = {"type": "spotMeta"}
+    dex_body = {"type": "perpDexs"}
+    for body in (meta_body, spot_body, dex_body):
+        if body["type"] not in _UNIVERSE_INFO_TYPES:
+            raise ValueError("refusing info type")
+    async with aiohttp.ClientSession() as session:
+        arcus, lighter, meta, spot, dexs = await asyncio.gather(
+            _isolated(arcus_url, lambda: _get_json(session, arcus_url, UNIVERSE_TIMEOUT_S)),
+            _isolated(lighter_url, lambda: _get_json(session, lighter_url, UNIVERSE_TIMEOUT_S)),
+            _isolated(_info_source(meta_body), lambda: _hl_info(session, meta_body, UNIVERSE_TIMEOUT_S)),
+            _isolated(_info_source(spot_body), lambda: _hl_info(session, spot_body, UNIVERSE_TIMEOUT_S)),
+            _isolated(_info_source(dex_body), lambda: _hl_info(session, dex_body, UNIVERSE_TIMEOUT_S)))
+    return MarketUniverseBodies(clock.now_ms(), arcus, meta, spot, dexs, lighter)
+
+
+# Phase 14 public books. Gaps keep each venue serial so a full-universe scan stays under the published
+# REST budgets: Lighter anonymous 60 requests / minute (phase0 REST_PACING_MS), HL l2Book weight 2
+# inside the 1200 weight / minute info budget. The seconds conversion below is a timeout, never a price.
+_SCAN_GAP_MS = {"arcus": 100, "entropy": 200, "lighter": 1_100}
+_SCAN_VENUES = ("arcus", "entropy", "lighter")
+
+
+@dataclass(frozen=True)
+class BookFetch:
+    """One public top-of-book read. ``error`` isolates that symbol; other symbols still return."""
+    exchange: str
+    symbol: str
+    source_url: str
+    body: Any | None
+    error: str | None
+    recv_ms: int
+
+
+async def fetch_lighter_order_book_details() -> IsolatedBody:
+    """Unauthenticated ``GET /orderBookDetails`` so a scan can resolve ``symbol -> market_id``."""
+    url = f"{LIGHTER_REST}/orderBookDetails"
+    async with aiohttp.ClientSession() as session:
+        return await _isolated(url, lambda: _get_json(session, url, UNIVERSE_TIMEOUT_S))
+
+
+async def _fetch_one_book(session: aiohttp.ClientSession, clock: Clock, exchange: str, symbol: str,
+                          market_id: int | None, depth_levels: int | None = None) -> BookFetch:
+    url = ""
+    try:
+        if depth_levels is not None and (
+                isinstance(depth_levels, bool) or not isinstance(depth_levels, int)
+                or depth_levels < 1 or depth_levels > 100):
+            return BookFetch(exchange, symbol, "", None, "depth levels must be 1..100", clock.now_ms())
+        if exchange == "arcus":
+            quoted = url_quote(symbol, safe="-._")
+            if depth_levels is None:
+                url = f"{ARCUS_REST}/v1/bbo/{quoted}"
+            else:
+                url = f"{ARCUS_REST}/v1/l2OrderBook/{quoted}?nLevels={depth_levels}"
+            body = await _get_json(session, url, REST_TIMEOUT_S)
+        elif exchange == "entropy":
+            url = f"POST {HL_INFO} l2Book"
+            body = await _hl_info(session, {"type": "l2Book", "coin": symbol}, REST_TIMEOUT_S)
+        elif exchange == "lighter":
+            if isinstance(market_id, bool) or not isinstance(market_id, int) or market_id < 0:
+                return BookFetch(exchange, symbol, "", None, "lighter market_id missing", clock.now_ms())
+            limit = 1 if depth_levels is None else depth_levels
+            url = f"{LIGHTER_REST}/orderBookOrders?market_id={market_id}&limit={limit}"
+            body = await _get_json(session, url, REST_TIMEOUT_S)
+        else:
+            return BookFetch(exchange, symbol, "", None, f"unknown exchange {exchange}", clock.now_ms())
+        return BookFetch(exchange, symbol, url, body, None, clock.now_ms())
+    except Exception as exc:
+        return BookFetch(exchange, symbol, url, None, _error_text(exc), clock.now_ms())
+
+
+async def _scan_venue(session: aiohttp.ClientSession, clock: Clock, exchange: str,
+                      jobs: list[tuple[str, int | None]], depth_levels: int | None = None) -> list[BookFetch]:
+    gap = _SCAN_GAP_MS[exchange]
+    out: list[BookFetch] = []
+    for index, (symbol, market_id) in enumerate(jobs):
+        if index:
+            await asyncio.sleep(gap / 1000)
+        fetched = await _fetch_one_book(session, clock, exchange, symbol, market_id, depth_levels)
+        if fetched.error and "429" in fetched.error:
+            await asyncio.sleep(gap / 1000)
+            fetched = await _fetch_one_book(session, clock, exchange, symbol, market_id, depth_levels)
+        out.append(fetched)
+    return out
+
+
+async def fetch_scan_books(clock: Clock, jobs: tuple[tuple[str, str, int | None], ...]) -> tuple[BookFetch, ...]:
+    """Public Arcus BBO, Entropy ``l2Book``, and Lighter ``orderBookOrders``. No credentials and no orders.
+
+    ``jobs`` are ``(exchange, symbol, market_id)``. ``market_id`` is used only for Lighter.
+    Venues run together. Inside one venue, requests are serial with ``_SCAN_GAP_MS``.
+    """
+    grouped: dict[str, list[tuple[str, int | None]]] = {name: [] for name in _SCAN_VENUES}
+    unknown: list[BookFetch] = []
+    for exchange, symbol, market_id in jobs:
+        if exchange not in grouped:
+            unknown.append(BookFetch(exchange, symbol, "", None, f"unknown exchange {exchange}", clock.now_ms()))
+            continue
+        grouped[exchange].append((symbol, market_id))
+    if not any(grouped.values()):
+        return tuple(unknown)
+    async with aiohttp.ClientSession() as session:
+        batches = await asyncio.gather(*[
+            _scan_venue(session, clock, exchange, grouped[exchange]) for exchange in _SCAN_VENUES])
+    out: list[BookFetch] = []
+    for batch in batches:
+        out.extend(batch)
+    out.extend(unknown)
+    return tuple(out)
+
+
+async def fetch_depth_books(clock: Clock, jobs: tuple[tuple[str, str, int | None], ...],
+                            n_levels: int = 20) -> tuple[BookFetch, ...]:
+    """Public L2 snapshots for an executable-size walk. No credentials and no orders.
+
+    Arcus ``GET /v1/l2OrderBook/{market}``, Entropy ``l2Book``, Lighter ``orderBookOrders``.
+    Same per-venue spacing as :func:`fetch_scan_books`. ``n_levels`` is 1..100.
+    """
+    grouped: dict[str, list[tuple[str, int | None]]] = {name: [] for name in _SCAN_VENUES}
+    unknown: list[BookFetch] = []
+    for exchange, symbol, market_id in jobs:
+        if exchange not in grouped:
+            unknown.append(BookFetch(exchange, symbol, "", None, f"unknown exchange {exchange}", clock.now_ms()))
+            continue
+        grouped[exchange].append((symbol, market_id))
+    if not any(grouped.values()):
+        return tuple(unknown)
+    async with aiohttp.ClientSession() as session:
+        batches = await asyncio.gather(*[
+            _scan_venue(session, clock, exchange, grouped[exchange], n_levels) for exchange in _SCAN_VENUES])
+    out: list[BookFetch] = []
+    for batch in batches:
+        out.extend(batch)
+    out.extend(unknown)
+    return tuple(out)
+
+
+__all__ = ["ARCUS_WS", "ENTROPY_DEX", "HL_WS", "KRAKEN_REST", "LIGHTER_WS", "Backoff", "BookFetch", "IsolatedBody",
+           "LiveTransport", "MarketUniverseBodies", "PegPoller", "ReconnectRequested", "RestReconcile",
+           "SessionStats", "SpecBodies", "VenueSession", "fetch_depth_books", "fetch_lighter_order_book_details",
+           "fetch_market_universe_bodies", "fetch_scan_books", "fetch_spec_bodies", "hl_l2book_fetcher",
            "kraken_ticker_fetcher", "sleep_ms"]

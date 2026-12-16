@@ -13,6 +13,14 @@ def utc_yyyymmdd(now_ms: int) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(now_ms // 1000))
 
 
+def utc_iso(now_ms: int) -> str:
+    """UTC timestamp ``YYYY-MM-DDTHH:MM:SS.mmmZ`` from integer Unix milliseconds. No float, no datetime."""
+    if not isinstance(now_ms, int) or isinstance(now_ms, bool) or now_ms < 0:
+        raise ValueError("now_ms must be a non-negative int")
+    seconds, millis = divmod(now_ms, 1000)
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + f".{millis:03d}Z"
+
+
 @runtime_checkable
 class Clock(Protocol):
     def now_ms(self) -> int:
@@ -50,4 +58,4 @@ class FakeClock:
         self._now = ms
 
 
-__all__ = ["Clock", "FakeClock", "SystemClock", "utc_yyyymmdd"]
+__all__ = ["Clock", "FakeClock", "SystemClock", "utc_iso", "utc_yyyymmdd"]

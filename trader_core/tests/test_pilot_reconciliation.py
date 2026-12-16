@@ -1,18 +1,20 @@
 """Read-only reconciliation: verified figures, and no zero substituted for a missing field."""
 from __future__ import annotations
 
+import importlib.util
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
-from trader_core.exec_base import BusinessRejectError
-from trader_core.exec_hyperliquid import fetch_info_read
+from trader_core.exec_base import BusinessRejectError, EnvironmentGuard, EnvironmentViolation
+from trader_core.exec_hyperliquid import fetch_info_read, fetch_public_mainnet_info
 from trader_core.live_readiness import (
     MAX_DAILY_LOSS_USD, MAX_TOTAL_PILOT_EXPOSURE_USD,
 )
 from trader_core.pilot_reconciliation import (
-    BREACH, DEGRADED, ENABLE_LIVE_TRADING, MODE, NORMAL, RECONCILIATION_MAX_AGE_MS, UNVERIFIED, VERIFIED,
-    build_snapshot, parse_arcus_venue, parse_entropy_venue,
+    BREACH, DEGRADED, ENABLE_LIVE_TRADING, INFO_SOURCE_MAINNET_PUBLIC, INFO_SOURCE_TESTNET, MODE, NORMAL,
+    RECONCILIATION_MAX_AGE_MS, UNVERIFIED, VERIFIED, build_snapshot, parse_arcus_venue, parse_entropy_venue,
 )
 from trader_core.pilot_reconciliation import (
     MAX_DAILY_LOSS_USD as RECON_LOSS_CAP,
@@ -148,3 +150,88 @@ def test_info_read_rejects_a_non_account_query_before_any_socket() -> None:
         fetch_info_read(None, "meta", "0x" + "ab" * 20)  # type: ignore[arg-type]
     with pytest.raises(BusinessRejectError):
         fetch_info_read(None, "clearinghouseState", "0x" + "ab" * 20, dex="spot")  # type: ignore[arg-type]
+    with pytest.raises(EnvironmentViolation):
+        fetch_info_read(
+            EnvironmentGuard("testnet"), "clearinghouseState", "0x" + "ab" * 20,
+            "https://api.hyperliquid.xyz", dex="io")
+
+
+def test_public_mainnet_info_rejects_anything_outside_the_io_read() -> None:
+    address = "0x" + "ab" * 20
+    with pytest.raises(BusinessRejectError):
+        fetch_public_mainnet_info("meta", user=address)
+    with pytest.raises(BusinessRejectError):
+        fetch_public_mainnet_info("clearinghouseState", user=address)
+    with pytest.raises(BusinessRejectError):
+        fetch_public_mainnet_info("clearinghouseState", user=address, dex="spot")
+    with pytest.raises(BusinessRejectError):
+        fetch_public_mainnet_info("portfolio", user="not-an-address")
+    with pytest.raises(BusinessRejectError):
+        fetch_public_mainnet_info("allMids", user=address)
+    assert ENABLE_LIVE_TRADING is False
+
+
+def _io_book(notional: str) -> dict:
+    return {"marginSummary": {"totalNtlPos": notional}, "assetPositions": [
+        {"position": {"szi": "1", "positionValue": notional}},
+    ]} if Decimal(notional) != 0 else {"marginSummary": {"totalNtlPos": "0"}, "assetPositions": []}
+
+
+def test_public_io_book_is_recorded_without_inventing_a_core_balance() -> None:
+    hip3 = _io_book("12")
+    portfolio = [["perpDay", {"pnlHistory": [[NOW_MS, "-1.5"]]}]]
+    core = _io_book("50")
+    venue = parse_entropy_venue(
+        core, hip3, portfolio, now_ms=NOW_MS, mids_ok=True, info_source=INFO_SOURCE_MAINNET_PUBLIC)
+    assert venue["venue_health"] == NORMAL
+    assert Decimal(venue["exposure_usd"]) == Decimal(12)
+    assert Decimal(venue["daily_loss_usd"]) == Decimal("1.5")
+    assert venue["info_source"] == INFO_SOURCE_MAINNET_PUBLIC
+    snapshot = build_snapshot(_arcus(), venue, now_ms=NOW_MS)
+    assert snapshot["mode"] == MODE
+    assert snapshot["is_simulated"] is False
+    assert snapshot["orders_sent"] is False
+    assert snapshot["mainnet"] is False
+    assert snapshot["entropy_info_source"] == INFO_SOURCE_MAINNET_PUBLIC
+    assert Decimal(snapshot["current_pilot_exposure_usd"]) == Decimal(12)
+    assert snapshot["risk_posture"] == NORMAL
+
+
+def test_public_io_failure_stays_unverified() -> None:
+    venue = parse_entropy_venue(
+        None, None, None, now_ms=NOW_MS, mids_ok=True, hip3_error="HTTPError",
+        info_source=INFO_SOURCE_MAINNET_PUBLIC)
+    assert venue["venue_health"] == DEGRADED
+    assert venue["exposure_usd"] is None
+    assert venue["daily_loss_usd"] is None
+    assert venue["reason"] == "hip3_io_unavailable"
+    missing = parse_entropy_venue(
+        None, {"marginSummary": {}, "assetPositions": []},
+        [["perpDay", {"pnlHistory": [[NOW_MS, "0"]]}]],
+        now_ms=NOW_MS, mids_ok=True, info_source=INFO_SOURCE_MAINNET_PUBLIC)
+    assert missing["exposure_usd"] is None
+    assert missing["reason"] == "hip3_field_missing"
+    snapshot = build_snapshot(_arcus(), venue, now_ms=NOW_MS)
+    assert snapshot["entropy_info_source"] == INFO_SOURCE_MAINNET_PUBLIC
+    assert snapshot["current_pilot_exposure_usd"] is None
+    assert snapshot["current_daily_loss_usd"] is None
+    assert snapshot["exposure_status"] == UNVERIFIED
+    assert snapshot["is_simulated"] is False
+    assert snapshot["orders_sent"] is False
+    assert ENABLE_LIVE_TRADING is False
+
+
+def test_default_entropy_source_stays_testnet() -> None:
+    snapshot = build_snapshot(_arcus(), _entropy(), now_ms=NOW_MS)
+    assert snapshot["entropy_info_source"] == INFO_SOURCE_TESTNET
+
+
+def test_public_flag_without_an_address_does_not_query() -> None:
+    path = Path(__file__).resolve().parents[1] / "scripts" / "run_pilot_reconciliation.py"
+    spec = importlib.util.spec_from_file_location("run_pilot_reconciliation", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.main(["--entropy-info-env", "mainnet_public"]) == 1
+    assert module.main(["--entropy-public-address", "0x" + "ab" * 20]) == 1
+    assert module.ENABLE_LIVE_TRADING is False

@@ -1,10 +1,17 @@
 """Read-only Arcus and Entropy exposure / daily-loss reconciliation.
 
-TESTNET ONLY. Refuses ``--live`` and a mainnet env file. Sends no orders and
-does not change ``ENABLE_LIVE_TRADING``. A failed read or a missing field is
-``UNVERIFIED`` and is never stored as zero.
+Refuses ``--live`` and a mainnet env file. Sends no orders and does not change
+``ENABLE_LIVE_TRADING``. A failed read or a missing field is ``UNVERIFIED`` and
+is never stored as zero.
+
+The default Entropy read is the testnet info host. ``--entropy-info-env mainnet_public``
+with ``--entropy-public-address`` switches only that venue to the unsigned public
+mainnet ``/info`` host (``allMids``, ``clearinghouseState`` for dex ``io``, and
+``portfolio``). It does not load a mainnet env file or a private key.
 
   uv run python scripts/run_pilot_reconciliation.py
+  uv run python scripts/run_pilot_reconciliation.py --entropy-info-env mainnet_public \\
+      --entropy-public-address 0x...
 
 Writes ``reports/phase20_pilot_reconciliation.json`` (gitignored with ``trader_core/reports/``).
 """
@@ -25,11 +32,11 @@ from trader_core.exec_arcus import TESTNET_REST as ARCUS_REST  # noqa: E402
 from trader_core.exec_arcus import fetch_markets, fetch_public_json  # noqa: E402
 from trader_core.exec_base import VenueId  # noqa: E402
 from trader_core.exec_hyperliquid import (  # noqa: E402
-    TESTNET_REST as HL_REST, fetch_all_mids, fetch_info_read, fetch_user_role,
+    TESTNET_REST as HL_REST, fetch_all_mids, fetch_info_read, fetch_public_mainnet_info, fetch_user_role,
 )
 from trader_core.pilot_reconciliation import (  # noqa: E402
-    DAY_MS, ENABLE_LIVE_TRADING, FILL_PAGE_LIMIT, build_snapshot, parse_arcus_venue,
-    parse_entropy_venue, render_text,
+    DAY_MS, ENABLE_LIVE_TRADING, FILL_PAGE_LIMIT, INFO_SOURCE_MAINNET_PUBLIC, build_snapshot,
+    parse_arcus_venue, parse_entropy_venue, render_text,
 )
 from trader_core.testnet_verifier import MainnetBlocked, MainnetUrlGuard, hyperliquid_info_user  # noqa: E402
 
@@ -114,6 +121,33 @@ def _info_user(guard: MainnetUrlGuard) -> str:
     return hyperliquid_info_user(configured, configured, role)
 
 
+def collect_entropy_public(address: str, now_ms: int) -> dict[str, Any]:
+    """Unsigned public mainnet ``io`` book. A failed query stays unverified."""
+    public = _address(address)
+    if not public:
+        return parse_entropy_venue(
+            None, None, None, now_ms=now_ms, mids_ok=False, hip3_error="account_unresolved",
+            info_source=INFO_SOURCE_MAINNET_PUBLIC)
+    mids_ok = False
+    try:
+        mids_ok = bool(fetch_public_mainnet_info("allMids"))
+    except Exception:
+        mids_ok = False
+
+    def _read(info_type: str, dex: str | None = None) -> tuple[Any, str | None]:
+        try:
+            return fetch_public_mainnet_info(info_type, user=public, dex=dex), None
+        except Exception as exc:
+            return None, _error_name(exc)
+
+    hip3, hip3_error = _read("clearinghouseState", "io")
+    portfolio, portfolio_error = _read("portfolio")
+    return parse_entropy_venue(
+        None, hip3, portfolio, now_ms=now_ms, mids_ok=mids_ok,
+        hip3_error=hip3_error, portfolio_error=portfolio_error,
+        info_source=INFO_SOURCE_MAINNET_PUBLIC)
+
+
 def collect_entropy(guard: MainnetUrlGuard, now_ms: int) -> dict[str, Any]:
     inner = guard.environment_guard
     mids_ok = False
@@ -152,9 +186,18 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", default=str(DEFAULT_OUT))
+    parser.add_argument("--entropy-info-env", default="testnet", choices=("testnet", "mainnet_public"))
+    parser.add_argument("--entropy-public-address", default="")
     args = parser.parse_args(argv)
     if ENABLE_LIVE_TRADING is not False:
         print("ENABLE_LIVE_TRADING must stay false", file=sys.stderr)
+        return 1
+    public_entropy = args.entropy_info_env == "mainnet_public"
+    if public_entropy and not _address(args.entropy_public_address):
+        print("entropy public address is required", file=sys.stderr)
+        return 1
+    if not public_entropy and args.entropy_public_address:
+        print("entropy public address requires mainnet_public", file=sys.stderr)
         return 1
     guard = MainnetUrlGuard()
     try:
@@ -164,7 +207,11 @@ def main(argv: list[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 1
     now_ms = SystemClock().now_ms()
-    snapshot = build_snapshot(collect_arcus(guard, now_ms), collect_entropy(guard, now_ms), now_ms=now_ms)
+    if public_entropy:
+        entropy = collect_entropy_public(args.entropy_public_address, now_ms)
+    else:
+        entropy = collect_entropy(guard, now_ms)
+    snapshot = build_snapshot(collect_arcus(guard, now_ms), entropy, now_ms=now_ms)
     if snapshot.get("enable_live_trading") is not False or snapshot.get("orders_sent") is not False:
         print("reconciliation lost its offline lock", file=sys.stderr)
         return 1

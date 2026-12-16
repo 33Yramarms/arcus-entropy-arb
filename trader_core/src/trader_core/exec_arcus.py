@@ -184,6 +184,24 @@ class ArcusExecution:
         self.signed.append({k: rec[k] for k in rec if k != "signature"})
         return body, str(ts), sig
 
+    def sign_cancel_ids(self, *, market_id: int, client_id: str, ts_ns: int | None = None) -> tuple[dict[str, Any], str, str]:
+        """Scheme 1 cancel for one working order, without a registry listing."""
+        if not isinstance(market_id, int) or isinstance(market_id, bool) or market_id < 0:
+            raise BusinessRejectError(self.venue, "market id is not a usable int")
+        if not isinstance(client_id, str) or not client_id:
+            raise BusinessRejectError(self.venue, "client id is empty")
+        ts = self._ts_ns() if ts_ns is None else ts_ns
+        payload = {"ad": self.address, "ai": self.account_index, "c": client_id,
+                   "ct": ts, "m": market_id, "op": 2, "v": 1}
+        sig = self._sign(arcus_scheme1_bytes(payload))
+        body: dict[str, Any] = {
+            "kind": "clientId", "address": self.address, "marketId": market_id,
+            "accountIndex": self.account_index, "clientId": client_id,
+        }
+        rec = {"op": "cancelOrder", "path": "/v1/cancelOrder", "body": body, "timestamp": str(ts)}
+        self.signed.append(rec)
+        return body, str(ts), sig
+
     def sign_schedule_cancel(self, deadline_ms: int | None, ts_ns: int | None = None) -> tuple[dict[str, Any], str, str]:
         ts = self._ts_ns() if ts_ns is None else ts_ns
         body: dict[str, Any] = {"address": self.address, "accountIndex": self.account_index}
@@ -320,6 +338,63 @@ class ArcusExecution:
         evs = _parse_arcus_ws(frame)
         self._events.extend(evs)
         return evs
+
+    async def list_open_order_rows(self) -> tuple[list[dict[str, Any]], bool]:
+        """Working orders and whether the page cap was hit before the book was exhausted."""
+        if self.dry_run:
+            raise RuntimeError("dry-run: Arcus network disabled")
+        headers = {"X-API-Key": self._api_key}
+        found: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        to_bound: int | None = None
+        truncated = False
+        for _page in range(ARCUS_ORDERS_MAX_PAGES):
+            data = await self._request(
+                "GET", "/v1/openOrders", params=self._order_query_params(to_bound=to_bound), headers=headers)
+            page = _order_rows(data)
+            for row in page:
+                key = str(row.get("orderId") or "") or f"{row.get('clientId')}:{row.get('marketId')}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append(row)
+            if len(page) < ARCUS_ORDERS_PAGE_LIMIT:
+                break
+            oldest = _oldest_time(page, "createdAt")
+            if oldest is None or oldest == to_bound:
+                truncated = True
+                break
+            to_bound = oldest
+        else:
+            truncated = True
+        return found, truncated
+
+    async def cancel_open_orders(self) -> dict[str, Any]:
+        """Cancel every working order on this account. Dry-run never opens a socket."""
+        rows, truncated = await self.list_open_order_rows()
+        cancelled = 0
+        failed = 0
+        for row in rows:
+            client = row.get("clientId")
+            market = _row_int(row, "marketId")
+            if not isinstance(client, str) or not client or market is None:
+                failed += 1
+                continue
+            body, ts, sig = self.sign_cancel_ids(market_id=market, client_id=client)
+            try:
+                await self._request("POST", "/v1/cancelOrder", body=body, headers=self._headers(ts, sig),
+                                    params={"address": self.address})
+                cancelled += 1
+            except ExecutionError:
+                failed += 1
+        return {"cancelled": cancelled, "failed": failed, "truncated": truncated, "seen": len(rows)}
+
+    async def fetch_positions_body(self) -> Any:
+        """Raw positions payload. A missing size is left for the caller; this does not invent zero."""
+        if self.dry_run:
+            raise RuntimeError("dry-run: Arcus network disabled")
+        return await self._request("GET", "/v1/positions", params={"address": self.address},
+                                   headers={"X-API-Key": self._api_key})
 
     async def query_positions(self) -> tuple[VenuePosition, ...]:
         if self.dry_run:

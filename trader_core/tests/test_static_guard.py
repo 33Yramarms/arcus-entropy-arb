@@ -16,7 +16,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = sorted((ROOT / "src").rglob("*.py"))
 SCRIPTS = sorted((ROOT / "scripts").rglob("*.py"))
 # Sprint 4A boundary: the transport is the ONLY module allowed to import network libraries / open sockets.
-NETWORK_ALLOWED = {"live_transport.py", "exec_arcus.py", "exec_hyperliquid.py", "exec_lighter.py"}
+NETWORK_ALLOWED = {"live_transport.py", "exec_arcus.py", "exec_hyperliquid.py", "exec_lighter.py",
+                    "exec_entropy_pilot.py"}
 
 
 def test_src_is_scanned() -> None:
@@ -59,7 +60,9 @@ def test_src_is_scanned() -> None:
             # Phase 20: offline live-admission gate (no network, no order path)
             "live_readiness.py",
             # Phase 20c: read-only exposure and daily-loss parser (no network)
-            "pilot_reconciliation.py"} <= names
+            "pilot_reconciliation.py",
+            # Phase 21: Arcus x Entropy pilot policy (no network)
+            "pilot_arcus_entropy.py"} <= names
 
 
 def test_no_float_anywhere_in_src() -> None:
@@ -178,6 +181,7 @@ PURE_MODULES = {"models.py", "evaluator.py", "risk.py", "registry.py", "registry
                 "canonical_mapping.py", "universe_scanner.py", "opportunity_ranker.py",
                 "capital_allocator.py", "multi_asset_paper.py", "risk_state_machine.py",
                 "testnet_verifier.py", "live_readiness.py", "pilot_reconciliation.py",
+                "pilot_arcus_entropy.py",
                 "hl_format.py", "presets.py",
                 "aggregator.py", "dec.py", "clock.py", "instruments.py",
                 # Sprint 4B: execution stack is Sans-I/O too (no network, no file I/O, no storage import)

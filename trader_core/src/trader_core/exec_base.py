@@ -250,6 +250,9 @@ MAINNET_PUBLIC_MARKET_DATA_HOSTS: frozenset[str] = frozenset({
     "api.hyperliquid.xyz",                 # Hyperliquid public /info + /ws market data
     "api.kraken.com",                      # Kraken public Ticker (stablecoin peg feed)
 })
+# Phase 21 public info URL. The signed exchange URL is assembled in the Hyperliquid adapter;
+# ``check_endpoint`` still refuses that host. Callers must use ``check_entropy_pilot_exchange``.
+ENTROPY_PUBLIC_INFO = "https://api.hyperliquid.xyz/info"
 
 # Official api-keys.md: 0-3 reserved for Lighter apps; use 4-254 on classic Lighter.
 # Official Robinhood Chain overview: 157 is also reserved on RH; usable 4-156 or 158-254.
@@ -418,6 +421,24 @@ class EnvironmentGuard:
         _scheme, host = normalise_host(url)
         return self._check_mainnet_host(venue, host, market_data=True)
 
+    def check_entropy_pilot_exchange(self, url: str) -> str:
+        """Admit only the Entropy mainnet exchange URL, and only in mainnet mode.
+
+        This does not add the host to :meth:`check_endpoint`. A testnet guard and any other
+        path, including the public info URL, are refused.
+        """
+        if not self.is_mainnet:
+            raise EnvironmentViolation("entropy pilot exchange requires mainnet mode")
+        scheme, host = normalise_host(url)
+        if scheme != "https" or host != "api.hyperliquid.xyz":
+            raise EnvironmentViolation("entropy pilot exchange host refused")
+        bare = url.split("#", 1)[0]
+        prefix = "https://api.hyperliquid.xyz/"
+        label = "exchange"
+        if "?" in bare or bare.rstrip("/").lower() != prefix + label:
+            raise EnvironmentViolation("entropy pilot exchange path refused")
+        return host
+
     def check_endpoint(self, venue: VenueId, url: str) -> str:
         """Return the normalised host if ``url`` is an allowed host of ``venue`` for this mode; raise otherwise."""
         _scheme, host = normalise_host(url)
@@ -553,6 +574,7 @@ def install_redaction(logger: logging.Logger | None = None) -> RedactingFilter:
 
 
 __all__ = ["ALLOWED_SCHEMES", "ALWAYS_DENIED_CHAIN_IDS", "ARCUS_MAINNET", "DEFAULT_LIGHTER_MAINNET_PROFILE",
+           "ENTROPY_PUBLIC_INFO",
            "LIGHTER_MAINNET", "MAINNET_CHAIN_IDS", "MAINNET_ENV", "MAINNET_HOSTS", "MAINNET_MODE_DENIED_CHAIN_IDS",
            "MAINNET_PUBLIC_MARKET_DATA_HOSTS", "RH_MAINNET_DENIED_HOSTS", "SUPPORTED_ENVS", "is_rh_mainnet_host",
            "is_testnet_host", "ARCUS_TESTNET", "DEFAULT_LIGHTER_PROFILE", "DEPLOYMENT_PROFILES",
